@@ -138,6 +138,6 @@ iRacing's own track files are encrypted and are not used.
 
 ### Car models
 
-The formula car in the replay is based on an Aston Martin AMR25 model by **TODO: author** ([TODO: link](https://example.com)), licensed under **TODO: licence**. It was stripped of its livery, decals and cockpit and compressed with [`scripts/prepare-car-model.mjs`](scripts/prepare-car-model.mjs); the viewer paints it in the lap colour.
+The formula car in the replay is based on [“Aston Martin Aramco AMR25”](https://sketchfab.com/3d-models/aston-martin-aramco-amr25-72ff2e7d2a56468d946f81fdffacc0b8) by [Abu Saif](https://sketchfab.com/abuhossain844), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was stripped of its livery, decals and cockpit and compressed with [`scripts/prepare-car-model.mjs`](scripts/prepare-car-model.mjs); the viewer paints it in the lap colour.
 
-The Mazda MX-5, which also stands in for the BMW M2, is based on a Mazda MX-5 race car model by **TODO: author** ([TODO: link](https://example.com)), licensed under **TODO: licence**. Its livery and sponsors were removed, the bodywork split into paint and trim and the model compressed with [`scripts/prepare-mx5-model.mjs`](scripts/prepare-mx5-model.mjs).
+The Mazda MX-5, which also stands in for the BMW M2, is based on [“Mazda MX5 Race Car”](https://sketchfab.com/3d-models/mazda-mx5-race-car-0274225dde57412289e22a2f0febd847) by [Peter Stephan](https://sketchfab.com/Peter.Stephan), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its livery and sponsors were removed, the bodywork split into paint and trim and the model compressed with [`scripts/prepare-mx5-model.mjs`](scripts/prepare-mx5-model.mjs).
