@@ -9,6 +9,7 @@ import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js'
 import { storedTrack, type StoredTrack } from '../lib/trackGeometry'
+import { centreFromRacingLine } from '../lib/racingLineCentre'
 import { buildTrackside, onFootprint, paintTimingBoard, type Footprint, type TimingBoard } from '../lib/trackside'
 import {
   surfaceMaps, planarUV, tiled, buildSky, skyColours, buildEnvironment, treeModels, bushGeometry, barkTexture,
@@ -21,9 +22,9 @@ const MAX_TRACK_PTS = 1500
 // fixed world units, which only worked while every track had a similar footprint:
 // the world is always 400 units across, so the Nordschleife (6 km wide, 3x Spa)
 // got a 152 m wide road and a 21 m long car, and neighbouring sections simply
-// overlapped. Deliberately about twice life size, so the track still reads
-// clearly from the chase camera.
-const ROAD_WIDTH_M = 24    // visible road surface
+// overlapped. Life size, like the car: a circuit with no stored width is drawn
+// twelve metres wide, about what a racing circuit is.
+const ROAD_WIDTH_M = 12    // visible road surface where no width is stored
 const LINE_WIDTH_M = 0.17  // per-lap driving line
 // Rubber laid down along the racing line: three nested bands, each barely
 // tinted, so the line has no edge and fades outwards the way a real one does.
@@ -1681,11 +1682,14 @@ export default function Replay3DViewer() {
   // animation loop to read the angles off wherever the last camera stood, so
   // taking over never jumps the view.
   const orbitRef = useRef({ yaw: 0, pitch: 0.25, radius: 0, init: false })
-  // The track camera's angles: turned with the middle mouse, kept across laps
-  // `pan` moves the point it looks at across the ground — right mouse — and
-  // `dist`/`radius` are the frame's size, which the drag needs to move the
-  // ground by as far as the mouse went
-  const trackOrbitRef = useRef({ yaw: 0.6, pitch: 0.85, panX: 0, panZ: 0, dist: 1, radius: 1, zoom: 1, metre: 1 })
+  // The track camera: where it is and which way it looks (pitch above zero
+  // looks down), kept across laps. `init` puts it back over the whole circuit.
+  // `dist` is how far it is to the spot it looks at and `view` how large the
+  // scene in front of it is — what the mouse handlers and the fog need — and
+  // `radius`/`metre` the circuit's size and the scene's metre.
+  const trackOrbitRef = useRef({ yaw: 0.6, pitch: 0.85, eyeX: 0, eyeY: 0, eyeZ: 0, init: true, dist: 1, view: 1, radius: 1, metre: 1 })
+  /** Keys held down to fly the track camera — W A S D, Q E, Shift */
+  const flyKeysRef = useRef(new Set<string>())
   const followIdxRef = useRef(0)
   const unitsRef = useRef<UnitSystem>('metric')   // read by the animation loop
 
@@ -1891,10 +1895,15 @@ export default function Replay3DViewer() {
   // A new lap selection resets the camera to the first (fastest) lap
   useEffect(() => { setFollowIdx(0); followIdxRef.current = 0 }, [laps])
   useEffect(() => {
-    const obs = new MutationObserver(() =>
-      setIsDark(document.documentElement.classList.contains('dark'))
-    )
+    const read = () => setIsDark(document.documentElement.classList.contains('dark'))
+    const obs = new MutationObserver(read)
     obs.observe(document.documentElement, { attributeFilter: ['class'] })
+    // Read once more now the watch is in place. Mounted together with the app,
+    // the viewer read the theme before the app had applied it, and the change
+    // could land while no observer was listening — React sets effects up, takes
+    // them down and sets them up again in development — so the playback bar and
+    // the HUD stayed light in a dark app.
+    read()
     return () => obs.disconnect()
   }, [])
   useEffect(() => { playingRef.current = playing }, [playing])
@@ -2239,9 +2248,11 @@ export default function Replay3DViewer() {
     const score = (s: { back: number; pit: number }) => s.pit * 4 + s.back
     const cleanest = sampled.reduce((best, s) => score(s) < score(best) ? s : best, sampled[0])
     // Where the real centreline is known, the road goes around *that* instead.
-    // Built from the driven line it centres the reference lap by construction,
+    // Built from the driven line it centred the reference lap by construction,
     // so no amount of detail could ever show a car taking a kerb or running
-    // wide — the one thing the view is for.
+    // wide — the one thing the view is for. Without one, the middle is guessed
+    // from how the lap was driven: outside into a corner, inside at the apex,
+    // outside on the way out (see centreFromRacingLine).
     const stored = storedTrack(
       sessions.find(s => s.id === parseLapKey(laps[0].lapKey).sessionId)?.track_id)
     // Everything below (road, curbs, runoff, terrain, trees) is offset from this
@@ -2251,7 +2262,8 @@ export default function Replay3DViewer() {
     // curvature noise to flip which way a corner bends — kerbs then flick from
     // one side of the road to the other every few metres.
     const basePts = smoothPath(
-      stored ? storedCentrelinePts(stored, cleanest.pts, tf) : cleanest.pts,
+      stored ? storedCentrelinePts(stored, cleanest.pts, tf)
+        : centreFromRacingLine(smoothPath(cleanest.pts, 12, tf.unitsPerMetre), ROAD_WIDTH_M / 2, CAR_WIDTH_M / 2, tf.unitsPerMetre),
       12, tf.unitsPerMetre)                              // ±12 m of track
     smoothHeights(basePts, 15, tf.unitsPerMetre)
     // The middle of the circuit and how far it reaches from there, for the
@@ -2265,9 +2277,10 @@ export default function Replay3DViewer() {
     }
     // Metres to world units for this track — see the *_M constants
     const M = tf.unitsPerMetre
-    // Laid around the driven line the road has to be drawn wide to read at all,
-    // and that width is what hides the racing line. On a stored centreline it
-    // can be life size, because the car's position within it now means something.
+    // Life size everywhere now. It used to be twice that without a stored
+    // track: laid around the driven line, the road had to be wide to read at all.
+    // With the middle guessed from the racing line the car's place on the road
+    // means something there too.
     // Distance from the centreline to each edge, per point, in world units and
     // aligned with basePts. `perp` points to the car's right, so the positive
     // side takes the right edge. Without stored widths everything falls back to
@@ -2280,23 +2293,19 @@ export default function Replay3DViewer() {
     // leaving it tilted over a level surface.
     const bank = bankAlong(basePts, cleanest.lap, tf)
     const ROAD_WIDTH = (stored ? stored.width : ROAD_WIDTH_M) * M
-    // Kerbs and paint are quoted life size. Without stored geometry the road is
-    // still drawn at twice size, and trim drawn life size against it would
-    // vanish — so it follows the road rather than the metre.
-    const DETAIL = stored ? 1 : 2
+    // Kerbs and paint are quoted life size, and the road is life size too
+    const DETAIL = 1
     // Chase camera offsets, in metres. Framing follows the car, not the world:
     // a life-size car on a stored centreline is half the size it used to be, so
     // holding these fixed pushed the camera twice as far back as it looks.
-    const CAM_SCALE = (stored ? CAR_WIDTH_M : CAR_WIDTH_WIDE_M) / CAR_WIDTH_WIDE_M
+    const CAM_SCALE = CAR_WIDTH_M / CAR_WIDTH_WIDE_M
     // Set from the reference shot rather than by eye: its horizon sits 12% of
     // the frame above centre, which is a view axis 7.8 degrees below horizontal.
     // With the aim point half the camera distance up the road, that fixes how
     // high the camera may stand — 9.5 put it at 13.5 degrees and the whole scene
     // tipped downwards.
     const CAM_BACK = 18 * M * CAM_SCALE, CAM_UP = 6.1 * M * CAM_SCALE
-    // Scaled like the rest of the trim: on a stored track everything is life
-    // size, without one the road is still drawn at twice size and a line this
-    // thin would disappear against it
+    // Scaled like the rest of the trim
     const LINE_WIDTH = LINE_WIDTH_M * DETAIL * M
 
     // ── Elevation terrain grid ─────────────────────────────────────────────
@@ -4285,7 +4294,7 @@ export default function Replay3DViewer() {
           // Porsche faces -Z natively → flip 180°; F1 faces +X → -90°; the
           // Mercedes is already built nose at +Z.
           baseModel.rotation.y = spec.rotY
-          fitToWorldUnits(baseModel, (stored ? CAR_WIDTH_M : CAR_WIDTH_WIDE_M) * M)
+          fitToWorldUnits(baseModel, CAR_WIDTH_M * M)
           // Split the wheels off before cloning — clones share geometry, so the
           // re-homing must happen exactly once
           prepareWheels(baseModel, modelParts)
@@ -5127,7 +5136,7 @@ export default function Replay3DViewer() {
           // fixed to the car, pitching under braking and rolling over the kerbs
           // with it. Placed off the formula model, a car 2 m wide: the air box
           // tops out at 1.06 m, the halo's hoop at 0.95 m around z = 0.
-          const s = (stored ? CAR_WIDTH_M : CAR_WIDTH_WIDE_M) * M / 2.0
+          const s = CAR_WIDTH_M * M / 2.0
           car0.updateMatrixWorld()
           // Just behind the halo's hoop and above the intake: the whole hoop in
           // frame, the cockpit under it, mirrors and front wheels either side.
@@ -5151,32 +5160,65 @@ export default function Replay3DViewer() {
           const carCenter = new THREE.Vector3(car0.position.x, carY + 1.4 * M, car0.position.z)
           cameraTargetRef.current.lerp(carCenter, lookAlpha)
         } else if (cameraModeRef.current === 'track') {
-          // The whole circuit from above, standing still whatever the cars do;
-          // the middle mouse turns it about the point it looks at, the right
-          // mouse slides that point across the circuit, the wheel brings it
-          // closer or takes it further out
-          // Its own zoom, which reaches from the whole circuit down to a few
-          // metres off the tarmac — see the wheel handler
+          // A camera to fly round the circuit, standing still whatever the cars
+          // do. It opens over the whole of it looking down at its middle. The
+          // left mouse looks round from where it is, the middle mouse swings it
+          // round the spot it looks at, the right mouse slides it over the
+          // ground and the wheel takes it towards that spot or back — see the
+          // mouse handlers. The keys fly it: W and S along the line of sight,
+          // down towards the ground when it looks down, A and D sideways, E and
+          // Q straight up and down, Shift for three times the pace.
           const o = trackOrbitRef.current
-          const dist = trackRadius * 2.2 * o.zoom
-          o.dist = dist
           o.radius = trackRadius
           o.metre = M
+          if (o.init) {
+            const d = trackRadius * 2.2
+            o.yaw = 0.6; o.pitch = 0.85
+            o.eyeX = trackCentre.x + Math.sin(o.yaw) * Math.cos(o.pitch) * d
+            o.eyeY = trackCentre.y + Math.sin(o.pitch) * d
+            o.eyeZ = trackCentre.z + Math.cos(o.yaw) * Math.cos(o.pitch) * d
+            o.init = false
+          }
           const cp = Math.cos(o.pitch)
-          const lookX = trackCentre.x + o.panX, lookZ = trackCentre.z + o.panZ
-          // Close in, the view looks at the ground there rather than at the
-          // circuit's average height, which on a hilly track is metres away
-          const look = new THREE.Vector3(lookX, trackCentre.y, lookZ)
-          const close = Math.min(1, Math.max(0, (dist / M - 60) / 400))
-          look.y = roadYAt(look) * (1 - close) + trackCentre.y * close
-          const eye = new THREE.Vector3(
-            lookX + Math.sin(o.yaw) * cp * dist,
-            look.y + Math.sin(o.pitch) * dist,
-            lookZ + Math.cos(o.yaw) * cp * dist)
-          // Never under the road, however low it is tipped
-          eye.y = Math.max(eye.y, roadYAt(eye) + 1.5 * M)
+          const dirX = -Math.sin(o.yaw) * cp, dirY = -Math.sin(o.pitch), dirZ = -Math.cos(o.yaw) * cp
+          const eye = new THREE.Vector3(o.eyeX, o.eyeY, o.eyeZ)
+          const keys = flyKeysRef.current
+          if (keys.size && dt > 0) {
+            // The pace grows with the height, so crossing the circuit from high
+            // up takes about as long as crossing a corner low down
+            const fast = keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1
+            const step = Math.max(25 * M, (eye.y - roadYAt(eye)) * 0.8) * fast * dt
+            const fly = (keys.has('KeyW') ? 1 : 0) - (keys.has('KeyS') ? 1 : 0)
+            const side = (keys.has('KeyD') ? 1 : 0) - (keys.has('KeyA') ? 1 : 0)
+            const lift = (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0)
+            eye.x += (dirX * fly + Math.cos(o.yaw) * side) * step
+            eye.y += (dirY * fly + lift) * step
+            eye.z += (dirZ * fly - Math.sin(o.yaw) * side) * step
+          }
+          // Over the circuit rather than off into the distance, above the ground
+          // and no higher than the whole circuit needs
+          const offX = eye.x - trackCentre.x, offZ = eye.z - trackCentre.z, off = Math.hypot(offX, offZ)
+          const reach = trackRadius * 2
+          if (off > reach) { eye.x = trackCentre.x + offX * reach / off; eye.z = trackCentre.z + offZ * reach / off }
+          const ground = roadYAt(eye)
+          eye.y = Math.min(trackCentre.y + trackRadius * 3, Math.max(ground + 1.5 * M, eye.y))
+          o.eyeX = eye.x; o.eyeY = eye.y; o.eyeZ = eye.z
+          // What it looks at: where the line of sight meets the ground — found
+          // twice, the second time with the height of the ground where the first
+          // landed — or, looking out across the circuit, a point well along it
+          const far = trackRadius * 3
+          let dist = far
+          if (dirY < -0.05) {
+            dist = Math.min(far, (eye.y - ground) / -dirY)
+            const landY = roadYAt(new THREE.Vector3(eye.x + dirX * dist, eye.y, eye.z + dirZ * dist))
+            dist = Math.min(far, Math.max(M, (eye.y - landY) / -dirY))
+          }
+          o.dist = dist
+          // How far off the scene in front is, for the fog and the depth range:
+          // looking out level from low down that is not the far point it looks at
+          o.view = Math.min(dist, Math.max(2 * M, eye.y - ground) * 2.5)
           cameraPosRef.current.copy(eye)
-          cameraTargetRef.current.copy(look)
+          cameraTargetRef.current.set(eye.x + dirX * dist, eye.y + dirY * dist, eye.z + dirZ * dist)
         } else if (cameraModeRef.current === 'free') {
           // Orbits the car at whatever angle the mouse has been dragged to. The
           // wheel still works: it scales the radius the same way it scales the
@@ -5357,9 +5399,10 @@ export default function Replay3DViewer() {
       {
         const overview = cameraModeRef.current === 'track'
         const fog = scene.fog as THREE.Fog | null
-        // How far the camera is from what it looks at: zoomed right in, the
-        // planes and the fog go back to what the close cameras use
-        const d = camera.position.distanceTo(cameraTargetRef.current)
+        // How far off the scene is: zoomed right in, the planes and the fog go
+        // back to what the close cameras use. The track camera knows it best —
+        // looking out level, what it looks at is far away but the ground is not.
+        const d = overview ? trackOrbitRef.current.view : camera.position.distanceTo(cameraTargetRef.current)
         if (fog) {
           if (overview) {
             if (!fogBeforeTrack) fogBeforeTrack = { near: fog.near, far: fog.far }
@@ -5862,11 +5905,14 @@ export default function Replay3DViewer() {
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()   // don't scroll the panel behind the viewer
       if (cameraModeRef.current === 'track') {
-        // From half again as far out as the whole circuit down to ten metres
-        // from the ground, in steps that feel the same at any height
+        // Towards the spot it looks at or back from it, in steps that feel the
+        // same at any height, stopping ten metres short of it
         const t = trackOrbitRef.current
-        const nearest = (10 * t.metre) / Math.max(1e-6, t.radius * 2.2)
-        t.zoom = Math.min(1.5, Math.max(nearest, t.zoom * Math.exp(e.deltaY * 0.0015)))
+        const next = Math.max(10 * t.metre, t.dist * Math.exp(e.deltaY * 0.0015))
+        const cp = Math.cos(t.pitch), move = t.dist - next
+        t.eyeX += -Math.sin(t.yaw) * cp * move
+        t.eyeY += -Math.sin(t.pitch) * move
+        t.eyeZ += -Math.cos(t.yaw) * cp * move
         return
       }
       const next = zoomRef.current * Math.exp(e.deltaY * 0.0012)
@@ -5887,6 +5933,8 @@ export default function Replay3DViewer() {
     if (!el) return
 
     let drag: { x: number; y: number; button: number } | null = null
+    // What the middle mouse swings the track camera round, and how far off it is
+    let pivot: { x: number; y: number; z: number; r: number } | null = null
 
     const move = (e: MouseEvent) => {
       if (!drag) return
@@ -5894,26 +5942,38 @@ export default function Replay3DViewer() {
         // The ground follows the mouse: dragged right, the circuit moves right.
         // A pixel is as much ground as the view spans at the point it looks at.
         const t = trackOrbitRef.current
-        const perPixel = t.dist * 2 * Math.tan(22.5 * Math.PI / 180) / Math.max(1, el.clientHeight)
+        const perPixel = t.view * 2 * Math.tan(22.5 * Math.PI / 180) / Math.max(1, el.clientHeight)
         const dx = (e.clientX - drag.x) * perPixel, dy = (e.clientY - drag.y) * perPixel
         // Screen right and screen up, laid flat on the ground; a view tipped
         // towards the horizon moves further per pixel up the screen
         const rightX = Math.cos(t.yaw), rightZ = -Math.sin(t.yaw)
         const upX = -Math.sin(t.yaw), upZ = -Math.cos(t.yaw)
         const tilt = 1 / Math.max(0.35, Math.sin(t.pitch))
-        t.panX += -rightX * dx + upX * dy * tilt
-        t.panZ += -rightZ * dx + upZ * dy * tilt
-        // Not so far that the circuit is lost off the edge
-        const reach = t.radius * 1.5, len = Math.hypot(t.panX, t.panZ)
-        if (len > reach) { t.panX *= reach / len; t.panZ *= reach / len }
+        t.eyeX += -rightX * dx + upX * dy * tilt
+        t.eyeZ += -rightZ * dx + upZ * dy * tilt
+        drag = { x: e.clientX, y: e.clientY, button: drag.button }
+        return
+      }
+      if (cameraModeRef.current === 'track' && drag.button === 0) {
+        // Looking round from where it stands: dragged right it turns right,
+        // dragged down it looks down — from nearly straight up to straight down
+        const t = trackOrbitRef.current
+        t.yaw -= (e.clientX - drag.x) * 0.004
+        t.pitch = Math.max(-1.3, Math.min(1.52, t.pitch + (e.clientY - drag.y) * 0.004))
         drag = { x: e.clientX, y: e.clientY, button: drag.button }
         return
       }
       if (cameraModeRef.current === 'track') {
+        // Swung round the spot it looked at when the drag began
         const t = trackOrbitRef.current
         t.yaw -= (e.clientX - drag.x) * 0.005
-        // From nearly level to straight down
-        t.pitch = Math.max(0.12, Math.min(1.5, t.pitch + (e.clientY - drag.y) * 0.005))
+        t.pitch = Math.max(-0.3, Math.min(1.5, t.pitch + (e.clientY - drag.y) * 0.005))
+        if (pivot) {
+          const cp = Math.cos(t.pitch)
+          t.eyeX = pivot.x + Math.sin(t.yaw) * cp * pivot.r
+          t.eyeY = pivot.y + Math.sin(t.pitch) * pivot.r
+          t.eyeZ = pivot.z + Math.cos(t.yaw) * cp * pivot.r
+        }
         drag = { x: e.clientX, y: e.clientY, button: drag.button }
         return
       }
@@ -5934,14 +5994,21 @@ export default function Replay3DViewer() {
     }
 
     const down = (e: MouseEvent) => {
-      // Right mouse only moves the track camera; everywhere else it does nothing
-      const pan = e.button === 2 && cameraModeRef.current === 'track'
-      if (e.button !== 1 && !pan) return
+      // Right mouse only moves the track camera, and the left only turns it —
+      // and only on the picture itself, not on the buttons laid over it
+      const trackCam = cameraModeRef.current === 'track'
+      const pan = e.button === 2 && trackCam
+      const look = e.button === 0 && trackCam && (e.target as HTMLElement | null)?.tagName === 'CANVAS'
+      if (e.button !== 1 && !pan && !look) return
       if (drag) return
       e.preventDefault()   // no middle-click autoscroll
       drag = { x: e.clientX, y: e.clientY, button: e.button }
-      if (pan) {
-        el.style.cursor = 'move'
+      if (e.button === 1 && trackCam) {
+        const t = trackOrbitRef.current, c = cameraTargetRef.current
+        pivot = { x: c.x, y: c.y, z: c.z, r: Math.hypot(t.eyeX - c.x, t.eyeY - c.y, t.eyeZ - c.z) }
+      }
+      if (pan || look) {
+        el.style.cursor = pan ? 'move' : 'grabbing'
         document.addEventListener('mousemove', move)
         document.addEventListener('mouseup', up)
         return
@@ -5982,10 +6049,8 @@ export default function Replay3DViewer() {
   const resetCamera = useCallback(() => {
     zoomRef.current = 1
     orbitRef.current = { yaw: 0, pitch: 0.25, radius: 0, init: true }
-    // The track view looks at the middle of the circuit again
-    trackOrbitRef.current.panX = 0
-    trackOrbitRef.current.panZ = 0
-    trackOrbitRef.current.zoom = 1
+    // The track view goes back over the whole circuit
+    trackOrbitRef.current.init = true
     cameraModeRef.current = 'chase'
     setCameraMode('chase')
     cameraMovedRef.current = false
@@ -6029,6 +6094,33 @@ export default function Replay3DViewer() {
   //   window.addEventListener('keydown', onKey)
   //   return () => window.removeEventListener('keydown', onKey)
   // }, [])
+
+  // W A S D, Q E and Shift fly the track camera (see the track branch of the
+  // animation loop). Only while that camera is the one in use, and not while typing.
+  useEffect(() => {
+    const FLY = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'ShiftLeft', 'ShiftRight'])
+    const keys = flyKeysRef.current
+    const onDown = (e: KeyboardEvent) => {
+      if (!FLY.has(e.code) || e.ctrlKey || e.metaKey || e.altKey) return
+      if (cameraModeRef.current !== 'track') return
+      const t = e.target as HTMLElement | null
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+      e.preventDefault()
+      keys.add(e.code)
+    }
+    const onUp = (e: KeyboardEvent) => { keys.delete(e.code) }
+    // A key let go while the window was not listening would keep flying
+    const clear = () => keys.clear()
+    window.addEventListener('keydown', onDown)
+    window.addEventListener('keyup', onUp)
+    window.addEventListener('blur', clear)
+    return () => {
+      window.removeEventListener('keydown', onDown)
+      window.removeEventListener('keyup', onUp)
+      window.removeEventListener('blur', clear)
+      keys.clear()
+    }
+  }, [])
 
   // Space bar toggles playback while the 3D view is open — ignored while typing,
   // and preventDefault stops it from scrolling or re-triggering a focused button

@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 import { speedFromKph, speedUnit, type UnitSystem } from '@/lib/units'
 import { useSessionStore, parseLapKey, getLapColor } from '@/store/session'
 import { useT } from '@/lib/i18n'
 import { getCornersForTrack, getTrackCornerCount, type CornerDef } from '@/lib/trackCorners'
+import { placeMapLabels } from '@/lib/mapLabels'
 
 interface LapChannelData {
   lap_number: number
@@ -20,6 +21,8 @@ interface Corner {
   /** What the circuit calls it — "8", or "Griffins Bend". Absent when the
    *  corners were found in the telemetry rather than read off a track map. */
   label?: string
+  /** The circuit's own number for it, where it has one */
+  turn?: number
 }
 
 interface LapCorners {
@@ -60,7 +63,8 @@ function matchDatabaseCorners(
       dist,
       minSpeed: minSpeed === Infinity ? 0 : minSpeed,
       sampleIdx: bestIdx,
-      label: c.name ?? `T${c.turn}`,
+      label: c.name ? `T${c.turn} · ${c.name}` : `T${c.turn}`,
+      turn: c.turn,
     }
   }).sort((a, b) => a.dist - b.dist)
 }
@@ -224,7 +228,7 @@ function buildChartData(
   })
 }
 
-function computeTransform(lats: number[], lons: number[]) {
+function computeTransform(lats: number[], lons: number[], width: number, height: number) {
   const minLat = Math.min(...lats), maxLat = Math.max(...lats)
   const minLon = Math.min(...lons), maxLon = Math.max(...lons)
   const latRange = maxLat - minLat || 1, lonRange = maxLon - minLon || 1
@@ -232,14 +236,15 @@ function computeTransform(lats: number[], lons: number[]) {
   // this the track comes out stretched east-west and corners land in the wrong spot
   const lonScale = Math.cos(((minLat + maxLat) / 2) * Math.PI / 180)
   const lonSpan = lonRange * lonScale
-  // 0.80 leaves 20% margin so corner labels don't get clipped
-  const scale = Math.min(200 / lonSpan, 200 / latRange) * 0.80
-  const ox = (200 - lonSpan * scale) / 2, oy = (200 - latRange * scale) / 2
-  return { minLat, minLon, scale, lonScale, ox, oy }
+  // A margin all round so the labels of corners on the outside have room
+  const margin = Math.max(24, Math.min(width, height) * 0.07)
+  const scale = Math.min((width - 2 * margin) / lonSpan, (height - 2 * margin) / latRange)
+  const ox = (width - lonSpan * scale) / 2, oy = (height - latRange * scale) / 2
+  return { minLat, minLon, scale, lonScale, ox, oy, height }
 }
 
 function project(lat: number, lon: number, tf: ReturnType<typeof computeTransform>) {
-  return { x: (lon - tf.minLon) * tf.scale * tf.lonScale + tf.ox, y: 200 - (lat - tf.minLat) * tf.scale - tf.oy }
+  return { x: (lon - tf.minLon) * tf.scale * tf.lonScale + tf.ox, y: tf.height - (lat - tf.minLat) * tf.scale - tf.oy }
 }
 
 // Find GPS position for a given lap_dist_pct value
@@ -252,6 +257,16 @@ function gpsAtDist(dist: number, lapDistPct: number[], lat: number[], lon: numbe
   }
   if (best >= lat.length) return null
   return { lat: lat[best], lon: lon[best] }
+}
+
+const LABEL_FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
+let measureCtx: CanvasRenderingContext2D | null = null
+/** How wide a piece of text is drawn, so a label's box fits the label */
+function textWidth(text: string, font: string) {
+  measureCtx ??= document.createElement('canvas').getContext('2d')
+  if (!measureCtx) return text.length * 7
+  measureCtx.font = font
+  return measureCtx.measureText(text).width
 }
 
 const CustomTooltip = ({ active, payload, label }: { active?: boolean; payload?: { name: string; value: number; color: string }[]; label?: string }) => {
@@ -274,6 +289,16 @@ export default function CornerSpeed() {
   const { sessions, selectedLapKeys, units } = useSessionStore()
   const [lapCorners, setLapCorners] = useState<LapCorners[]>([])
   const [loading, setLoading] = useState(false)
+  // The map is laid out in the pixels it is drawn at, so its text stays one size
+  // however large the map is — a bigger map is room between the labels
+  const [mapEl, setMapEl] = useState<HTMLDivElement | null>(null)
+  const [mapSize, setMapSize] = useState({ w: 0, h: 0 })
+  useEffect(() => {
+    if (!mapEl) return
+    const ro = new ResizeObserver(([e]) => setMapSize({ w: Math.round(e.contentRect.width), h: Math.round(e.contentRect.height) }))
+    ro.observe(mapEl)
+    return () => ro.disconnect()
+  }, [mapEl])
 
   useEffect(() => {
     if (selectedLapKeys.length === 0 || sessions.length === 0) { setLapCorners([]); return }
@@ -359,7 +384,7 @@ export default function CornerSpeed() {
   // Reference lap for track map (most corners, prefer one with GPS)
   const ref = lapCorners.reduce((a, b) => a.corners.length >= b.corners.length ? a : b)
   const gpsLap = lapCorners.find(l => l.lat.length > 10) ?? null
-  const tf = gpsLap ? computeTransform(gpsLap.lat, gpsLap.lon) : null
+  const mapW = mapSize.w || 480, mapH = mapSize.h || 360
 
   return (
     <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-background">
@@ -408,46 +433,22 @@ export default function CornerSpeed() {
       </div>
 
       {/* Track map + detail table */}
-      <div className={`grid gap-4 ${tf ? 'grid-cols-[300px_1fr]' : 'grid-cols-1'}`}>
+      <div className={`grid gap-4 ${gpsLap ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
 
         {/* Track map with turn markers */}
-        {tf && gpsLap && (
-          <div className="bg-card rounded-xl border border-border shadow-sm p-3">
-            <h3 className="text-xs font-semibold text-foreground mb-2">Track Map</h3>
-            <svg viewBox="0 0 200 200" className="w-full" style={{ aspectRatio: '1' }}>
-              {/* Track outline */}
-              {Array.from({ length: Math.floor((gpsLap.lat.length - 1) / STEP) }, (_, k) => {
-                const i = k * STEP
-                const p1 = project(gpsLap.lat[i], gpsLap.lon[i], tf)
-                const p2 = project(gpsLap.lat[i + STEP] ?? gpsLap.lat[i], gpsLap.lon[i + STEP] ?? gpsLap.lon[i], tf)
-                return <line key={i} x1={p1.x} y1={p1.y} x2={p2.x} y2={p2.y}
-                  stroke="rgba(150,150,150,0.35)" strokeWidth={3} strokeLinecap="round" />
-              })}
-              {/* Corner markers from reference lap */}
-              {ref.corners.map((corner, idx) => {
-                const gps = gpsAtDist(corner.dist, ref.lapDistPct, gpsLap.lat, gpsLap.lon)
-                if (!gps) return null
-                const pt = project(gps.lat, gps.lon, tf)
-                return (
-                  <g key={idx}>
-                    <circle cx={pt.x} cy={pt.y} r={5} fill="hsl(var(--primary))" opacity={0.9} />
-                    <text
-                      x={pt.x} y={pt.y - 8}
-                      textAnchor="middle"
-                      fontSize={8}
-                      fontWeight="bold"
-                      fill="hsl(var(--foreground))"
-                      stroke="hsl(var(--background))"
-                      strokeWidth={2.5}
-                      paintOrder="stroke"
-                    >
-                      T{idx + 1}
-                    </text>
-                  </g>
-                )
-              })}
-            </svg>
-            <p className="text-xs text-muted-foreground/70 mt-2 leading-snug">{t('cornersApproximate')}</p>
+        {gpsLap && (
+          <div className="bg-card rounded-xl border border-border shadow-sm p-4 min-w-0 flex flex-col">
+            <h3 className="text-sm font-semibold text-foreground mb-2">Track Map</h3>
+            {/* As tall as the corner table beside it and no taller: the map fills the
+                space the table makes rather than pushing the page into a scroll */}
+            <div className="relative flex-1 min-h-[360px]">
+              <div ref={setMapEl} className="absolute inset-0 overflow-hidden">
+                <CornerMap lap={gpsLap} refLap={ref} width={mapW} height={mapH} />
+              </div>
+            </div>
+            {!ref.corners.some(c => c.turn != null) && (
+              <p className="text-xs text-muted-foreground/70 mt-2 leading-snug">{t('cornersApproximate')}</p>
+            )}
           </div>
         )}
 
@@ -503,5 +504,56 @@ export default function CornerSpeed() {
         </div>
       </div>
     </div>
+  )
+}
+
+const NUM_FONT = `700 12px ${LABEL_FONT}`
+const NAME_FONT = `400 11px ${LABEL_FONT}`
+const NAME_GAP = 5
+
+function CornerMap({ lap, refLap, width, height }: { lap: LapCorners; refLap: LapCorners; width: number; height: number }) {
+  const layout = useMemo(() => {
+    const tf = computeTransform(lap.lat, lap.lon, width, height)
+    const track = Array.from({ length: Math.floor((lap.lat.length - 1) / STEP) + 1 }, (_, k) =>
+      project(lap.lat[k * STEP], lap.lon[k * STEP], tf))
+    const marks = refLap.corners.flatMap((corner, idx) => {
+      const gps = gpsAtDist(corner.dist, refLap.lapDistPct, lap.lat, lap.lon)
+      if (!gps) return []
+      // "T1 · La Source" in the table: the name is what follows the dot
+      const name = corner.label?.includes(' · ') ? corner.label.split(' · ').slice(1).join(' · ') : undefined
+      const text = `T${corner.turn ?? idx + 1}`
+      const numW = textWidth(text, NUM_FONT)
+      const w = numW + (name ? NAME_GAP + textWidth(name, NAME_FONT) : 0) + 6
+      return [{ dot: project(gps.lat, gps.lon, tf), text, name, size: { w, h: 17 } }]
+    })
+    const boxes = placeMapLabels(marks.map(m => m.dot), track, marks.map(m => m.size), width, height)
+    return { track, marks, boxes }
+  }, [lap, refLap, width, height])
+
+  const { track, marks, boxes } = layout
+  return (
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="block" style={{ fontFamily: LABEL_FONT }}>
+      <polyline points={track.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}
+        fill="none" stroke="rgba(150,150,150,0.4)" strokeWidth={4} strokeLinecap="round" strokeLinejoin="round" />
+      {/* A thin line to a label that had to sit further out, from its dot to the label's nearest edge */}
+      {marks.map((m, i) => {
+        const b = boxes[i]
+        if (b.reach <= 12) return null
+        const x = Math.max(b.x, Math.min(b.x + b.w, m.dot.x)), y = Math.max(b.y, Math.min(b.y + b.h, m.dot.y))
+        return <line key={`l${i}`} x1={m.dot.x} y1={m.dot.y} x2={x} y2={y}
+          stroke="hsl(var(--muted-foreground))" strokeOpacity={0.55} strokeWidth={1} />
+      })}
+      {marks.map((m, i) => (
+        <circle key={`d${i}`} cx={m.dot.x} cy={m.dot.y} r={4} fill="hsl(var(--primary))" />
+      ))}
+      {marks.map((m, i) => (
+        <text key={`t${i}`} x={boxes[i].x + 3} y={boxes[i].y + 13}
+          fontSize={12} fontWeight={700} fill="hsl(var(--foreground))"
+          stroke="hsl(var(--card))" strokeWidth={3.5} strokeLinejoin="round" paintOrder="stroke">
+          {m.text}
+          {m.name && <tspan dx={NAME_GAP} fontSize={11} fontWeight={400} fill="hsl(var(--muted-foreground))">{m.name}</tspan>}
+        </text>
+      ))}
+    </svg>
   )
 }

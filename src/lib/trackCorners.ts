@@ -60,17 +60,40 @@ const COUNT_DB: { key: string; layouts: Record<string, number>; default: number 
 // through. iRacing prints the numbers on its own track maps, and those are
 // public — where a stored track carries them, they are the real thing: the
 // circuit's own numbering, and its names where it has them.
+//
+// The map prints numbers and names as separate labels — "1" at the corner and
+// "La Source" beside it — so read as they are, Spa came out with 33 corners
+// where it has 19, every named one listed twice and a straight among them. The
+// numbers are the corners. Each name goes to the nearest number along the lap,
+// "T1 · La Source"; a name with no number near it — "Kemmel Straight" — is not
+// a corner and is left out. A circuit whose map names its corners without
+// numbering them keeps the names, numbered in order.
+/** How far along the lap a name may sit from its corner's number */
+const NAME_REACH = 0.04
+
 export function getCornersForTrack(trackId: number | null | undefined): CornerDef[] | null {
   const stored = storedTrack(trackId)
   if (!stored?.corners?.length) return null
-  return stored.corners.map((c, i) => ({
-    // "3" is a number, "Griffins Bend" is a name; a circuit numbers what it
-    // numbers and names what it names, and both appear on the same map
-    turn: /^\d+$/.test(c.label) ? Number(c.label) : i + 1,
-    name: /^\d+$/.test(c.label) ? undefined : c.label,
-    lat: c.lat,
-    lon: c.lon,
-  }))
+  const isNumber = (label: string) => /^\d+$/.test(label)
+  const numbered = stored.corners.filter(c => isNumber(c.label))
+  if (!numbered.length) {
+    return stored.corners.map((c, i) => ({ turn: i + 1, name: c.label, lat: c.lat, lon: c.lon }))
+  }
+  const lapGap = (a: number, b: number) => { const d = Math.abs(a - b); return Math.min(d, 1 - d) }
+  const corners: CornerDef[] = numbered.map(c => ({ turn: Number(c.label), lat: c.lat, lon: c.lon }))
+  // Nearest names first, so where two names reach for one number the closer keeps it
+  // Some names come off the map cut short — Bathurst's "The Cutting" reads "The",
+  // "Hell Corner" reads "Corner". A word like that alone names nothing.
+  const names = stored.corners.filter(c => !isNumber(c.label) && !/^(the|corner|turn|bend|curve)$/i.test(c.label.trim()))
+    .map(c => {
+      let best = -1, gap = Infinity
+      numbered.forEach((nc, k) => { const g = lapGap(c.pct, nc.pct); if (g < gap) { gap = g; best = k } })
+      return { label: c.label, best, gap }
+    })
+    .filter(x => x.best >= 0 && x.gap <= NAME_REACH)
+    .sort((a, b) => a.gap - b.gap)
+  for (const x of names) if (!corners[x.best].name) corners[x.best].name = x.label
+  return corners
 }
 
 /** Returns the known corner count for a track+layout, or null if unknown. */
