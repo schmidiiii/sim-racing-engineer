@@ -132,6 +132,12 @@ Recommended models: `llama3.1`, `mistral`, `qwen2.5`
 
 ### Track geometry
 
-The stored circuits are built by the scripts in [`scripts/`](scripts/) from OpenStreetMap ways and the [TUM racetrack database](https://github.com/TUMFTM/racetrack-database), fitted to a real driven lap and checked against it. The check is whether the car stays inside the width stored for that spot, not how close the driven line is to the middle — a racing line is supposed to leave the middle.
+The stored circuits are built by the scripts in [`scripts/`](scripts/) from OpenStreetMap ways, the [TUM racetrack database](https://github.com/TUMFTM/racetrack-database) and iRacing's own published track maps, fitted to a real driven lap and checked against it. Each file records which of the three it came from. The check is whether the car stays inside the width stored for that spot, not how close the driven line is to the middle — a racing line is supposed to leave the middle.
 
 iRacing's own track files are encrypted and are not used.
+
+### Car models
+
+The formula car in the replay is based on an Aston Martin AMR25 model by **TODO: author** ([TODO: link](https://example.com)), licensed under **TODO: licence**. It was stripped of its livery, decals and cockpit and compressed with [`scripts/prepare-car-model.mjs`](scripts/prepare-car-model.mjs); the viewer paints it in the lap colour.
+
+The Mazda MX-5, which also stands in for the BMW M2, is based on a Mazda MX-5 race car model by **TODO: author** ([TODO: link](https://example.com)), licensed under **TODO: licence**. Its livery and sponsors were removed, the bodywork split into paint and trim and the model compressed with [`scripts/prepare-mx5-model.mjs`](scripts/prepare-mx5-model.mjs).

@@ -56,15 +56,21 @@ export const parseLapKey = (key: string): { sessionId: string; lapNumber: number
 // trace, and a lap wearing the same colour would make its own trace look like
 // an ABS section. Teal and rose keep the first two places, which is what almost
 // every comparison uses.
+//
+// The rest are spread round the colour wheel and ordered so each new lap lands
+// as far as it can from those already picked. Indigo, violet and sky sat within
+// a few degrees of each other and of teal, fuchsia next to rose: with five or
+// more laps selected half of them looked the same, on the cars most of all.
 const LAP_COLORS = [
   '#64AAB2', // Teal
   '#F43F5E', // Rose
-  '#818CF8', // Indigo
-  '#34D399', // Emerald
-  '#E879F9', // Fuchsia
-  '#38BDF8', // Sky
-  '#A78BFA', // Violet
-  '#94A3B8', // Slate
+  '#84CC16', // Lime
+  '#9333EA', // Purple
+  '#2563EB', // Blue
+  // Mid grey rather than white: the colour is also text on the light theme
+  '#64748B', // Slate
+  '#059669', // Green
+  '#EC4899', // Pink
 ]
 
 export const getLapColor = (colorIndex: number) => LAP_COLORS[colorIndex % LAP_COLORS.length]

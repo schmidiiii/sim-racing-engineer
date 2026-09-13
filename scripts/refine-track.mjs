@@ -15,7 +15,7 @@
 // reading keep the OSM position and take the width of their neighbours.
 
 import fs from 'node:fs'
-import { pickSource, fetchTile, sampleSmooth, luminance, findPaintedEdge, EARTH } from './lib/ortho.mjs'
+import { pickSource, fetchTile, sampleSmooth, luminance, findPaintedEdge, findMaterialEdge, EARTH } from './lib/ortho.mjs'
 
 const CACHE = 'scripts/.ortho-cache'
 const TILE_PX = 800
@@ -32,8 +32,12 @@ const track = JSON.parse(fs.readFileSync(file, 'utf8'))
 const C = track.centreline
 const src = pickSource(C[0][0], C[0][1])
 if (!src) { console.error('no open imagery source covers this track'); process.exit(1) }
+// Which edge this imagery can actually show: a painted line where it is sharp
+// enough for one, the change from tarmac to grass where it is not
+const byMaterial = src.edge === 'material'
+const minRidge = src.minRidge ?? MIN_RIDGE
 console.log(`${track.displayName} — ${C.length} points`)
-console.log(`imagery: ${src.name}\n`)
+console.log(`imagery: ${src.name} (${byMaterial ? 'tarmac against grass' : 'painted edge'})\n`)
 
 const cs = Math.cos(C[0][0] * Math.PI / 180)
 
@@ -81,15 +85,18 @@ const measure = i => {
     for (let m = 0; m <= REACH; m += STEP) {
       const c = sampleSmooth(tile, lat + py * dir * m / EARTH, lon + px * dir * m / (EARTH * cs))
       if (!c) return null
-      prof.push(luminance(c))
+      prof.push(byMaterial ? c : luminance(c))
     }
-    return findPaintedEdge(prof, STEP, MIN_HALF, MAX_HALF)
+    return byMaterial
+      ? findMaterialEdge(prof, STEP, MIN_HALF, MAX_HALF)
+      : findPaintedEdge(prof, STEP, MIN_HALF, MAX_HALF)
   }
   const L = side(1), R = side(-1)
   // The ridge height doubles as a confidence measure: a real painted edge scores
   // around 100, a chance bright patch under 30, and readings below the threshold
-  // scatter by six metres — worth nothing.
-  if (!L || !R || L.ridge < MIN_RIDGE || R.ridge < MIN_RIDGE) return null
+  // scatter by six metres — worth nothing. The material search has its own scale
+  // and its own threshold, both carried by the source.
+  if (!L || !R || L.ridge < minRidge || R.ridge < minRidge) return null
   return { left: L.at, right: R.at, perp: { px, py } }
 }
 
@@ -120,6 +127,38 @@ if (!known.length) {
 }
 const fallback = med(known)
 for (let i = 0; i < halfWidth.length; i++) if (halfWidth[i] == null) halfWidth[i] = fallback
+
+// How fast the edge may move sideways as the road runs on. Measured stretches
+// and filled ones meet abruptly otherwise: at Watkins Glen the width stepped by
+// 7.5 m between two points five metres apart, which draws as the road pinching
+// shut and flaring open again. A real road tapers over tens of metres.
+{
+  const n = halfWidth.length
+  let span = 0
+  for (let i = 0; i < n; i++) {
+    const a = C[i], b = C[(i + 1) % n]
+    span += Math.hypot((b[1] - a[1]) * cs, b[0] - a[0]) * EARTH
+  }
+  const step = span / n
+  const maxStep = 0.08 * step          // 8 cm per metre travelled, about 4.5°
+  let worst = 0
+  for (let i = 0; i < n; i++) worst = Math.max(worst, Math.abs(halfWidth[(i + 1) % n] - halfWidth[i]) * 2)
+  // Two passes each way: a narrow spot has to be able to open out over several
+  // points, and the wrap at the line is part of the lap like any other stretch
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < n * 2; i++) {
+      const c = i % n, p = (i - 1 + n) % n
+      halfWidth[c] = Math.min(Math.max(halfWidth[c], halfWidth[p] - maxStep), halfWidth[p] + maxStep)
+    }
+    for (let i = n * 2; i > 0; i--) {
+      const c = i % n, nx = (i + 1) % n
+      halfWidth[c] = Math.min(Math.max(halfWidth[c], halfWidth[nx] - maxStep), halfWidth[nx] + maxStep)
+    }
+  }
+  let after = 0
+  for (let i = 0; i < n; i++) after = Math.max(after, Math.abs(halfWidth[(i + 1) % n] - halfWidth[i]) * 2)
+  console.log(`width tapered: largest step between neighbours ${worst.toFixed(1)} m -> ${after.toFixed(1)} m`)
+}
 
 const moved = []
 const out = C.map(([lat, lon], i) => {

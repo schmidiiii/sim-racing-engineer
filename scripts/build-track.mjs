@@ -27,7 +27,7 @@ const EARTH = 111320
 // is mapped as "Pit Lane" and "Support Pit Lane", and filtering on that wiped
 // out 44% of the lap. Which strand is the racing line is decided below, by
 // where the car actually drove.
-const NOT_THE_CIRCUIT = /paddock|karting|kart|service|access|runoff/i
+const NOT_THE_CIRCUIT = /paddock|karting|\bkart\b|service|access|runoff/i
 
 function readIbt(file) {
   const fd = fs.openSync(file, 'r')
@@ -109,20 +109,37 @@ function readIbt(file) {
   return { yaml, field, lap: clean[0].pts }
 }
 
+// The main instance answers 504 for minutes at a time under load, and a whole
+// batch of builds can land inside one bad spell. The mirrors run the same
+// database, so a refusal from one is worth nothing more than trying the next.
+const OVERPASS = [
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+]
+
 async function overpass(bbox) {
   const q = `[out:json][timeout:90];
     way["highway"="raceway"](${bbox.join(',')});
     out geom;`
-  const r = await fetch('https://overpass-api.de/api/interpreter', {
-    method: 'POST',
-    headers: {
-      'User-Agent': 'sim-racing-engineer track builder (github.com/schmidiiii/sim-racing-engineer)',
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: 'data=' + encodeURIComponent(q),
-  })
-  if (!r.ok) throw new Error('Overpass returned ' + r.status)
-  return (await r.json()).elements.filter(e => e.geometry)
+  let lastErr = 'no endpoint tried'
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'User-Agent': 'sim-racing-engineer track builder (github.com/schmidiiii/sim-racing-engineer)',
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: 'data=' + encodeURIComponent(q),
+      })
+      if (!r.ok) { lastErr = 'Overpass returned ' + r.status; continue }
+      return (await r.json()).elements.filter(e => e.geometry)
+    } catch (e) {
+      lastErr = String(e.message || e)
+    }
+  }
+  throw new Error(lastErr)
 }
 
 async function build(ibtPath) {

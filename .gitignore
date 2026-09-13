@@ -30,3 +30,21 @@ installer/
 scripts/.ortho-cache/
 scripts/.buildable.json
 scripts/*.bak
+
+# iRacing credentials, the session they buy, and the maps they fetch. The login
+# is a password in a file — it must never be able to reach a commit. The maps
+# are iRacing's own content and stay on the machine that downloaded them.
+scripts/.iracing-auth.json
+scripts/.iracing-session.json
+scripts/.iracing-maps/
+
+# Downloaded model sources and trial assets. The replay ships the prepared
+# models under public/carmodels (see scripts/prepare-*.mjs); the archives they
+# came from, and the models tried and not used, stay local.
+public/*.zip
+public/*.glb
+public/carmodels/grandstand/
+public/carmodels/handpainted_pine_tree.glb
+public/carmodels/low_poly_tree_pack.glb
+public/carmodels/race_fence.glb
+public/trackmap/

@@ -7,7 +7,14 @@ import { speedFromMps, speedUnit, tempFromC, tempUnit, fuelFromL, fuelUnit, spee
 import * as THREE from 'three'
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js'
 import { storedTrack, type StoredTrack } from '../lib/trackGeometry'
+import { buildTrackside, onFootprint, paintTimingBoard, type Footprint, type TimingBoard } from '../lib/trackside'
+import {
+  surfaceMaps, planarUV, tiled, buildSky, skyColours, buildEnvironment, treeModels, bushGeometry, barkTexture,
+  foliageTextures, foliageMaterial, woodMaterial, groundShadeTexture, windUniforms, glowTexture, type TreeModel,
+  cloudTextures, smokeTextures, sparkTexture, forestEdgeTexture, rng, type SkyDome,
+} from '../lib/sceneLook'
 
 const MAX_TRACK_PTS = 1500
 // Scene dimensions are metres, converted with tf.unitsPerMetre. They used to be
@@ -43,17 +50,62 @@ const TREE_CLEAR_M = 45    // trees start this far beyond the road edge
 // has to keep pace or it looks lost.
 const CAR_WIDTH_M = 2.1
 const CAR_WIDTH_WIDE_M = 4
-const TREE_MIN_M = 9, TREE_MAX_M = 22
+// Half the width of the ground the sun's shadow map covers, and how far back
+// along its light the sun stands from the middle of it
+// Daylight: the sun, and the fill from sky and ground
+const DAY_SUN = 3.5, DAY_FILL = 1.2
+// Whether the video walls show the live TV picture. Switched off for now, to
+// find out how much of the frame time the second view of the scene takes.
+const VIDEO_WALLS_LIVE = true
+// To see the light at another hour: every daylight session is lit as if at this
+// hour of the day (9 = nine in the morning). null follows the session's own time.
+const SUN_HOUR_OVERRIDE: number | null = null
+
+/** How the scene is lit: daylight, the blue hour around sunset and sunrise, or night */
+type LightPhase = 'day' | 'dusk' | 'night'
+
+/** The hour of the day, 0–24, from iRacing's "12:00 pm" — or a 24-hour "17:30" */
+function hourOfDay(text?: string | null): number | null {
+  const m = text?.match(/(\d{1,2}):(\d{2})\s*(am|pm)?/i)
+  if (!m) return null
+  const h = Number(m[1]), min = Number(m[2]) / 60
+  if (!m[3]) return (h % 24) + min
+  return (h % 12) + (/pm/i.test(m[3]) ? 12 : 0) + min
+}
+
+/** How high the sun stands: 1 at noon, 0 at six in the morning and the evening,
+ *  below zero through the night */
+const sunHeight = (hour: number) => Math.sin((hour - 6) / 12 * Math.PI)
+
+/** Daylight until the sun is low, the blue hour either side of sunset and
+ *  sunrise — some eighty minutes each — and night between */
+function phaseAt(hour: number): LightPhase {
+  const e = sunHeight(hour)
+  return e > 0.15 ? 'day' : e > -0.22 ? 'dusk' : 'night'
+}
+const SHADOW_HALF_M = 90
+const SUN_DIST_M = 300
+const WORLD_UP = new THREE.Vector3(0, 1, 0)
 const SPEEDS = [0.25, 0.5, 1, 2, 4]
 const TRACE_SAMPLES = 220 // rolling telemetry history length (frames)
 
-// iRacing open-wheel car name patterns
-const OPEN_WHEEL_RE = /formula|f1\b|f2\b|f3\b|f4\b|ir18|indycar|dallara|fr2\.0|ray|superformula/i
+// iRacing open-wheel car name patterns. The junior single-seaters name neither
+// their chassis nor a formula — iRacing calls them "USF2000", "USF Juniors" and
+// "Indy Pro 2000" — so they are matched by name.
+const OPEN_WHEEL_RE =
+  /formula|f1\b|f2\b|f3\b|f4\b|ir18|indycar|dallara|fr2\.0|ray|superformula|usf ?\d|usf ?juniors|indy pro/i
 
 const GT_MODEL_URL = '/carmodels/55z27frcahz4-P911GT/Porsche_911_GT2.obj'
-const F1_MODEL_URL = '/carmodels/98-f1-low-poly/F1.obj'
+// A current formula car, stripped of its livery, cockpit and decals and
+// compressed by scripts/prepare-car-model.mjs
+const F1_MODEL_URL = '/carmodels/f1-2025/f1.glb'
 const MERC_MODEL_URL = '/carmodels/mercedesgt3/source/amg_evo_3.glb'
+// A Mazda MX-5 race car, straightened, split into paint and trim and compressed
+// by scripts/prepare-mx5-model.mjs. It stands in for the BMW M2 as well: the
+// nearest thing to a small front-engined saloon racer there is.
+const MX5_MODEL_URL = '/carmodels/mx5/mx5.glb'
 const PORSCHE_RE = /porsche/i
+const MX5_RE = /mx-?5|mazda|bmw ?m2\b/i
 
 // How to read a car model. The two OBJ cars name their parts "part 007" and
 // "default3", so their wheels and glazing have to be found by shape. The
@@ -67,6 +119,14 @@ interface CarModelParts {
   glass: RegExp    // darkened, like the glazing on the OBJ cars
   lamp: RegExp     // brake lights
   head: RegExp     // headlights — lit rather than darkened
+  /** Materials that take the lap colour. Everything else — carbon, rubber,
+   *  metal, glass — keeps its own, which is most of what makes a car look built
+   *  rather than dipped in paint. Without it the whole car is painted. */
+  paint?: RegExp
+  /** Of the rest, the ones that keep their own look — lamps and lenses. The
+   *  others go satin black, rims graphite and glazing dark tinted glass: a
+   *  livery's white trim does nothing for a car painted in a lap colour. */
+  keep?: RegExp
 }
 interface CarModelSpec {
   url: string
@@ -80,11 +140,74 @@ const MERC_PARTS: CarModelParts = {
   spin:   /^(TYRE|RIM|Disc)_/,
   tyre:   /^TYRE_/,
   // Motion-blur copies of the rims sit inside the real ones, and the interior
-  // is sealed behind glass that the lap colour turns opaque anyway
-  hide:   /BLUR|^INT_/,
-  glass:  /EXT_Windows|Windshield|Wing/i,
+  // is sealed behind glass that the lap colour turns opaque anyway. Sponsor
+  // banners, logos and number plates go too: a replay has no business wearing
+  // somebody's brands.
+  hide:   /BLUR|^INT_|Banner|Logo|numberplate|lumirank/i,
+  glass:  /EXT_Windows|Windshield/i,
   lamp:   /Glass_Emissive_Rear/i,
   head:   /Headlight_Glass|Glass_Emissive_Headlights/i,
+  paint:  /Carpaint/i,
+  keep:   /Emissive|Light|Lighthouse|AUX_LIGHT|Headlight/i,
+}
+
+const NEVER = /(?!)/
+const F1_PARTS: CarModelParts = {
+  corner: /_(LF|RF|LR|RR)_/,
+  spin:   /^(TYRE|RIM|DISC)_/,
+  tyre:   /^TYRE_/,
+  hide:   NEVER,
+  glass:  NEVER,
+  // No brake lights on a formula car; its rain light stands in, so braking
+  // still shows from behind
+  lamp:   /^RAINLIGHT_/,
+  head:   NEVER,
+  paint:  /^Paint$/,
+  // Its materials were made for this viewer already
+  keep:   /./,
+}
+
+const MX5_PARTS: CarModelParts = {
+  corner: /_(LF|RF|LR|RR)_/,
+  spin:   /^(TYRE|RIM|DISC)_/,
+  tyre:   /^TYRE_/,
+  hide:   NEVER,
+  glass:  /^GLASS_|^Glass$/,
+  lamp:   /^TAILLIGHT_/,
+  head:   /^HEADLIGHT_/,
+  paint:  /^Paint$/,
+  // Lenses and what sits behind them keep their look; the rest is made for
+  // this viewer already
+  keep:   /Light|LampHousing|Trim|Rubber|RimMetal/,
+}
+
+/** Which model stands in for a car, from its iRacing screen name */
+function modelForCar(carName: string): CarModelSpec {
+  if (OPEN_WHEEL_RE.test(carName)) return { url: F1_MODEL_URL, rotY: 0, openWheel: true, parts: F1_PARTS }
+  if (PORSCHE_RE.test(carName))    return { url: GT_MODEL_URL, rotY: Math.PI, openWheel: false }
+  if (MX5_RE.test(carName))        return { url: MX5_MODEL_URL, rotY: 0, openWheel: false, parts: MX5_PARTS }
+  // Already built nose at +Z with the left side at +X, so it needs no turn
+  return { url: MERC_MODEL_URL, rotY: 0, openWheel: false, parts: MERC_PARTS }
+}
+
+// Car models as loaded, kept for as long as the app runs. Every switch of
+// session rebuilds the scene, and each rebuild fetched, decoded and parsed its
+// models again — the cars stood as grey boxes for most of a second while it did.
+// Each build gets its own copy: the preparation turns, scales and re-homes the
+// wheels on it. The geometry is shared, which the preparation leaves alone apart
+// from vertex colours it writes the same way every time.
+const loadedModels = new Map<string, Promise<THREE.Group>>()
+function loadCarModel(url: string): Promise<THREE.Group> {
+  let loading = loadedModels.get(url)
+  if (!loading) {
+    loading = /\.gl(b|tf)$/i.test(url)
+      ? new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).loadAsync(url).then(g => g.scene as unknown as THREE.Group)
+      : new OBJLoader().loadAsync(url)
+    // A failed load is tried again next time rather than remembered
+    loading.catch(() => loadedModels.delete(url))
+    loadedModels.set(url, loading)
+  }
+  return loading.then(model => model.clone(true))
 }
 
 interface LapChannelData {
@@ -124,7 +247,15 @@ interface LapReplayData {
   tyreTempBands: Record<Corner, { l: number[]; m: number[]; r: number[] }>
   tyreWear: Record<Corner, { l: number[]; m: number[]; r: number[] }>
   absActive: number[]   // 1 while the ABS is reducing brake pressure
+  // For sparks: vertical acceleration in m/s² (gravity included, so ~9.8 at
+  // rest) and ride height per corner in metres. Open-wheel cars log it at the
+  // plank and go to zero and below when it touches the road.
+  vertAccel: number[]
+  rideHeight: Record<Corner, number[]>
   onPitRoad: number[]   // 1 while the car is on pit road
+  /** What the car is driving on: iRacing's TrackSurfaceMaterial — 1-4 asphalt,
+   *  15-18 grass, 19-22 dirt, 23 sand, 24-25 gravel. Empty until the extras load. */
+  surface: number[]
   timestamps: number[]
 }
 
@@ -178,8 +309,9 @@ const meanOf = (a?: number[]): number | null =>
 const gearLabel = (gear: number): string =>
   gear < 0 ? 'R' : gear === 0 ? 'N' : String(gear)
 
-/** The fixed cameras, plus `free` — the one the middle mouse button drives. */
-type CameraMode = 'chase' | 'cockpit' | 'front' | 'tv' | 'free'
+/** The fixed cameras, plus `free` — the one the middle mouse button drives —
+ *  and `track`, the whole circuit from above, which the middle mouse turns. */
+type CameraMode = 'chase' | 'cockpit' | 'front' | 'tv' | 'free' | 'track'
 
 interface WorldTF {
   centerLat: number
@@ -293,6 +425,12 @@ function unwrapAngles(src: number[]): number[] {
     out[i] = src[i] + shift
   }
   return out
+}
+
+function resampleNearest(src: number[], length: number): number[] {
+  if (src.length === 0 || src.length === length) return src
+  const ratio = (src.length - 1) / Math.max(1, length - 1)
+  return Array.from({ length }, (_, i) => src[Math.round(i * ratio)] ?? 0)
 }
 
 function resample(src: number[], length: number): number[] {
@@ -444,11 +582,110 @@ function smoothPath(pts: THREE.Vector3[], windowMetres: number, unitsPerMetre: n
   })
 }
 
+// Heights of a path averaged along it, over ±windowMetres with weights falling
+// off linearly, round the loop where the path closes.
+//
+// iRacing records altitude in steps of 10 cm. Every height of the road comes
+// from that channel, so the road rose in a staircase of 10 cm treads, and a car
+// following it stepped up and down with it — hidden at speed, where a tread
+// passes in a frame, but a slow car visibly hopped its way round. A symmetric
+// average leaves a steady gradient exactly as it was and only rounds off crests
+// and dips, by a few centimetres over ±15 m.
+function smoothHeights(pts: THREE.Vector3[], windowMetres: number, unitsPerMetre: number) {
+  const n = pts.length
+  if (n < 3) return
+  const R = windowMetres * unitsPerMetre
+  const closed = pts[0].distanceTo(pts[n - 1]) < 30 * unitsPerMetre
+  const out = new Float64Array(n)
+  for (let i = 0; i < n; i++) {
+    let sum = pts[i].y, weight = 1
+    for (const dir of [1, -1]) {
+      let dist = 0
+      for (let k = 1; k < n; k++) {
+        const ia = i + (k - 1) * dir, ib = i + k * dir
+        if (!closed && (ib < 0 || ib >= n)) break
+        const a = pts[(ia + n) % n], b = pts[(ib + n) % n]
+        dist += Math.hypot(b.x - a.x, b.z - a.z)
+        if (dist >= R) break
+        const w = 1 - dist / R
+        sum += b.y * w; weight += w
+      }
+    }
+    out[i] = sum / weight
+  }
+  for (let i = 0; i < n; i++) pts[i].y = out[i]
+}
+
+/** How steeply the track is banked at each point of a path, in radians, read off
+ *  the car that drove it.
+ *
+ *  iRacing's Roll is the car's attitude in the world, and on a banked corner it
+ *  is dominated by the road under it — 14° on the Karussell, more than twice
+ *  that on a speedway — while a flat circuit only ever shows the two or three
+ *  degrees the suspension gives up in a corner. That is the whole separation:
+ *  ignore the first couple of degrees as body roll, believe the rest.
+ *
+ *  It leaves real banking a shade shallower than it is, and a very stiff car in
+ *  a fast flat corner may still tilt the road a degree. Both are invisible next
+ *  to what this is for — a car leaning through a banked corner while the road
+ *  under it stays level.
+ */
+function bankAlong(base: THREE.Vector3[], lap: LapReplayData, tf: WorldTF): Float64Array | null {
+  const n = base.length, m = lap.roll.length
+  if (!m || m !== lap.lat.length) return null
+  const DEAD = 2 * Math.PI / 180      // body roll, discarded
+  const MAX = 35 * Math.PI / 180      // beyond this it is a spin, not a road
+
+  // Projected once — the search below looks at each sample many times over
+  const dx = new Float64Array(m), dz = new Float64Array(m)
+  for (let k = 0; k < m; k++) {
+    const q = toWorld(lap.lat[k], lap.lon[k], 0, tf)
+    dx[k] = q.x; dz[k] = q.z
+  }
+
+  // Both run round the lap in the same direction, so a moving index finds the
+  // nearest driven sample without going round again
+  const raw = new Float64Array(n)
+  let j = 0
+  for (let i = 0; i < n; i++) {
+    const p = base[i]
+    let best = Infinity, bj = j
+    for (let step = 0; step < m; step++) {
+      const k = (j + step) % m
+      const d = (dx[k] - p.x) ** 2 + (dz[k] - p.z) ** 2
+      if (d < best) { best = d; bj = k }
+      else if (step > 40) break        // moved past it — the next base point starts here
+    }
+    j = bj
+    const r = lap.roll[bj]
+    const mag = Math.max(0, Math.abs(r) - DEAD)
+    // Positive = the right-hand side of the road is the high one. Roll is
+    // positive with the car's left side up, which is the same road the other
+    // way round.
+    raw[i] = -Math.sign(r) * Math.min(mag, MAX)
+  }
+
+  // A road's camber changes over tens of metres, never between two samples;
+  // whatever is left of the car's own movements goes here
+  const out = new Float64Array(n)
+  const W = 8
+  for (let i = 0; i < n; i++) {
+    let sum = 0
+    for (let k = -W; k <= W; k++) sum += raw[(i + k + n) % n]
+    out[i] = sum / (W * 2 + 1)
+  }
+  return out
+}
+
 // Local corner radius per vertex, measured over a fixed arc length either side
 // (three adjacent samples are far too short a baseline to be meaningful).
 // posR/negR hold the radius for the side the path bends toward; the other side
 // is Infinity since offsetting away from a corner never folds.
-function lateralLimits(pts: THREE.Vector3[]): { perp: THREE.Vector3[]; posR: Float64Array; negR: Float64Array } {
+//
+// `bank` tilts the cross-section: the perpendicular is rotated about the path,
+// so everything laid out along it — the road, its markings, the kerbs — leans
+// with the track instead of lying flat under a leaning car.
+function lateralLimits(pts: THREE.Vector3[], bank?: Float64Array | null): { perp: THREE.Vector3[]; posR: Float64Array; negR: Float64Array } {
   const n = pts.length
   const perp: THREE.Vector3[] = new Array(n)
   const posR = new Float64Array(n).fill(Infinity)
@@ -470,6 +707,14 @@ function lateralLimits(pts: THREE.Vector3[]): { perp: THREE.Vector3[]; posR: Flo
   for (let i = 0; i < n; i++) {
     const tan = pathTangent(pts, i, lastTan)
     perp[i] = new THREE.Vector3(-tan.z, 0, tan.x)
+    // Rotated about the path itself, so the cross-section keeps its width and
+    // only changes how it sits. Still unit length: cos² + sin² = 1.
+    const bnk = bank?.[i]
+    if (bnk) {
+      perp[i].x *= Math.cos(bnk)
+      perp[i].z *= Math.cos(bnk)
+      perp[i].y = Math.sin(bnk)
+    }
     const ia = atArc(i, -RADIUS_ARC), ic = atArc(i, RADIUS_ARC)
     if (ia === i || ic === i) continue           // too close to either end
     const a = pts[ia], b = pts[i], c = pts[ic]
@@ -495,72 +740,25 @@ function lateralLimits(pts: THREE.Vector3[]): { perp: THREE.Vector3[]; posR: Flo
   return { perp, posR: spread(posR), negR: spread(negR) }
 }
 
-// Surface textures, drawn rather than shipped.
-//
-// Photographs would mean licence terms and megabytes in the installer for
-// something seen at speed from behind a car. Generated noise costs nothing, and
-// what actually reads at this distance is the grain: asphalt wants a fine dark
-// speckle, grass a coarser mottling, sand something in between. Each tile is
-// made to wrap, so it repeats along the track without a seam.
-const surfaceTexture = (() => {
-  const cache = new Map<string, THREE.Texture>()
-  return (kind: 'asphalt' | 'grass' | 'sand'): THREE.Texture => {
-    const key = kind
-    const hit = cache.get(key)
-    if (hit) return hit
-    const N = 256
-    const cv = document.createElement('canvas')
-    cv.width = cv.height = N
-    const ctx = cv.getContext('2d')!
-    const img = ctx.createImageData(N, N)
-    // Near white, because the texture *multiplies* the material colour rather
-    // than replacing it. Sitting at a quarter brightness, as it first did, simply
-    // turned the road black. What is wanted is grain, not a shade.
-    const spec = {
-      asphalt: { base: 232, grain: 12, scale: 1, warm: 0 },
-      grass:   { base: 226, grain: 20, scale: 4, warm: -1 },
-      sand:    { base: 230, grain: 16, scale: 2, warm: 1 },
-    }[kind]
-    // Value noise at two scales: the coarse one gives patches, the fine one grain
-    const lattice = (n: number) => {
-      const g = new Float32Array(n * n)
-      for (let i = 0; i < g.length; i++) g[i] = Math.random()
-      return (x: number, y: number) => {
-        const xi = Math.floor(x), yi = Math.floor(y)
-        const tx = x - xi, ty = y - yi
-        const at = (a: number, b: number) => g[((b % n) + n) % n * n + ((a % n) + n) % n]
-        const sx = tx * tx * (3 - 2 * tx), sy = ty * ty * (3 - 2 * ty)
-        const a = at(xi, yi) + (at(xi + 1, yi) - at(xi, yi)) * sx
-        const b = at(xi, yi + 1) + (at(xi + 1, yi + 1) - at(xi, yi + 1)) * sx
-        return a + (b - a) * sy
-      }
-    }
-    const coarse = lattice(8), fine = lattice(32)
-    for (let y = 0; y < N; y++) {
-      for (let x = 0; x < N; x++) {
-        const u = x / N, v = y / N
-        const n = coarse(u * 8 * spec.scale, v * 8 * spec.scale) * 0.6
-                + fine(u * 32, v * 32) * 0.4
-        const lum = spec.base + (n - 0.5) * 2 * spec.grain
-        const o = (y * N + x) * 4
-        img.data[o]     = Math.max(0, Math.min(255, lum + spec.warm * 6))
-        img.data[o + 1] = Math.max(0, Math.min(255, lum))
-        img.data[o + 2] = Math.max(0, Math.min(255, lum - spec.warm * 6))
-        img.data[o + 3] = 255
-      }
-    }
-    ctx.putImageData(img, 0, 0)
-    const tex = new THREE.CanvasTexture(cv)
-    tex.wrapS = tex.wrapT = THREE.RepeatWrapping
-    cache.set(key, tex)
-    return tex
-  }
-})()
-
 // Soft limit: equals `d` on straights, approaches the corner radius asymptotically
 // in tight corners. Never reaches it, so the offset can't fold through the centre,
 // and unlike a hard clamp it tapers instead of kinking.
-const softOffset = (d: number, R: number) => Number.isFinite(R) ? d / (1 + d / R) : d
+/** How far the ribbon may reach sideways in a corner of radius `R`.
+ *
+ *  A road is as wide as it is, and it keeps that width through every corner —
+ *  the only reason to give any of it up is that the inside of a bend cannot
+ *  reach further than the bend's own centre without turning itself inside out.
+ *  So the width stands until the offset has all but reached the radius, and only
+ *  the impossible remainder is eased away.
+ *
+ *  It used to start giving way immediately (`d / (1 + d/R)`), which cost width
+ *  everywhere: a quarter of a metre on a 200 m sweep, and a third of the road
+ *  through Portland's chicane, where nothing was ever in danger of folding. */
+const softOffset = (d: number, R: number) => {
+  if (!Number.isFinite(R) || R <= 0) return d
+  const limit = R * 0.95
+  return d <= limit ? d : limit + (d - limit) / (1 + (d - limit) / (R * 0.2))
+}
 
 // How far a strip may reach sideways before it runs into a *different* part of
 // the track. Corner radius alone isn't enough: the Nordschleife folds back on
@@ -597,13 +795,17 @@ function selfClearance(pts: THREE.Vector3[], perp: THREE.Vector3[], minArcSep: n
 
 // Offset a centreline sideways by a signed distance, limited so it can never
 // fold through a corner (see lateralLimits).
-function offsetPath(pts: THREE.Vector3[], dist: number | number[], yOff = 0): THREE.Vector3[] {
-  const { perp, posR, negR } = lateralLimits(pts)
+function offsetPath(pts: THREE.Vector3[], dist: number | number[], yOff = 0, bank?: Float64Array | null): THREE.Vector3[] {
+  const { perp, posR, negR } = lateralLimits(pts, bank)
   return pts.map((p, i) => {
     const want = typeof dist === 'number' ? dist : dist[i]
     const mag = Math.abs(want), sign = Math.sign(want)
     const d = sign * softOffset(mag, sign >= 0 ? posR[i] : negR[i])
-    return p.clone().addScaledVector(perp[i], d).setY(p.y + yOff)
+    // The height follows the tilted perpendicular too. Resetting it to the
+    // centreline's height, as this did, put everything on the high side of a
+    // banked corner under the tarmac — Spa lost its edge lines through Eau
+    // Rouge — and left it floating on the low side.
+    return p.clone().addScaledVector(perp[i], d).setY(p.y + perp[i].y * d + yOff)
   })
 }
 
@@ -658,24 +860,39 @@ function buildRibbon(
   // to 16.6 m wide and is up to 1.4 m wider on one side than the other.
   width: number | { pos: number[]; neg: number[] },
   close = false,
+  /** Radians per point — tilts the ribbon with the banking of the track */
+  bank?: Float64Array | null,
+  /** Close the loop on vertices of its own rather than the first pair. A
+   *  texture runs along the ribbon by distance, and sharing the first pair made
+   *  the closing quad span the whole lap's worth of it — the asphalt at the
+   *  start/finish line came out as one smeared grey. Not for ribbons that carry
+   *  a per-vertex colour set sized to the points. */
+  seamless = false,
 ): THREE.BufferGeometry {
   const n = pts.length
-  const positions = new Float32Array(n * 2 * 3)
-  const uvs = new Float32Array(n * 2 * 2)
+  const extra = close && seamless && n > 1 ? 1 : 0
+  const positions = new Float32Array((n + extra) * 2 * 3)
+  const uvs = new Float32Array((n + extra) * 2 * 2)
   const indices: number[] = []
-  const { perp, posR, negR } = lateralLimits(pts)
+  const { perp, posR, negR } = lateralLimits(pts, bank)
   let along = 0                       // distance travelled, for the texture to run along
 
   for (let i = 0; i < n; i++) {
     if (i > 0) along += pts[i].distanceTo(pts[i - 1])
     const hPos = typeof width === 'number' ? width / 2 : width.pos[i]
     const hNeg = typeof width === 'number' ? width / 2 : width.neg[i]
-    const L = pts[i].clone().addScaledVector(perp[i],  softOffset(hPos, posR[i]))
-    const R = pts[i].clone().addScaledVector(perp[i], -softOffset(hNeg, negR[i]))
+    const dPos = softOffset(hPos, posR[i]), dNeg = softOffset(hNeg, negR[i])
+    const L = pts[i].clone().addScaledVector(perp[i],  dPos)
+    const R = pts[i].clone().addScaledVector(perp[i], -dNeg)
 
     const o = i * 6
     positions[o]     = L.x; positions[o + 1] = L.y; positions[o + 2] = L.z
     positions[o + 3] = R.x; positions[o + 4] = R.y; positions[o + 5] = R.z
+    // World units across and along, so a texture repeats at a fixed size in
+    // metres whatever the width. They were allocated but never written, which
+    // left every vertex at 0,0 and the asphalt a single flat pixel of its texture.
+    uvs[i * 4]     = dPos;  uvs[i * 4 + 1] = along
+    uvs[i * 4 + 2] = -dNeg; uvs[i * 4 + 3] = along
 
     if (i < n - 1) {
       const a = i * 2, b = i * 2 + 1, c = i * 2 + 2, d = i * 2 + 3
@@ -685,7 +902,16 @@ function buildRibbon(
   // Close the loop: connect last vertex pair back to first, sealing the start/finish gap
   if (close && n > 1) {
     const a = (n - 1) * 2, b = (n - 1) * 2 + 1
-    indices.push(a, b, 1, a, 1, 0)
+    if (extra) {
+      // A copy of the first pair, carrying on the distance
+      positions.copyWithin(n * 6, 0, 6)
+      const v = along + pts[n - 1].distanceTo(pts[0])
+      uvs[n * 4] = uvs[0]; uvs[n * 4 + 1] = v
+      uvs[n * 4 + 2] = uvs[2]; uvs[n * 4 + 3] = v
+      indices.push(a, b, n * 2 + 1, a, n * 2 + 1, n * 2)
+    } else {
+      indices.push(a, b, 1, a, 1, 0)
+    }
   }
 
   const geom = new THREE.BufferGeometry()
@@ -695,31 +921,85 @@ function buildRibbon(
   return geom
 }
 
+// Reflections for paint and rims. Set by the scene once its renderer exists;
+// until then the materials simply go without.
+let carEnvMap: THREE.Texture | null = null
+
 // Tint every mesh in a loaded model with the lap colour, wheels excluded — they
 // stay black so the car reads as a car rather than a monochrome blob
-function applyLapColor(model: THREE.Object3D, hexColor: string) {
+function applyLapColor(model: THREE.Object3D, hexColor: string, parts?: CarModelParts) {
+  const paint = parts?.paint
   const color = new THREE.Color(hexColor)
   model.traverse(child => {
     const mesh = child as THREE.Mesh
     if (!mesh.isMesh || mesh.userData.isWheel) return
+    if (paint) {
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+      if (!mats.some(m => paint.test(m.name))) {
+        // Its own material, given the same reflections as the paint
+        mesh.material = mats.length > 1 ? mats.map(m => dressPart(m, parts)) : dressPart(mats[0], parts)
+        mesh.castShadow = true
+        return
+      }
+    }
     // Dispose any existing material(s) to avoid leaks
     if (Array.isArray(mesh.material)) mesh.material.forEach(m => m.dispose())
     else if (mesh.material) mesh.material.dispose()
     // vertexColors carries the wing/glass darkening — see shadeDarkParts
-    mesh.material = new THREE.MeshLambertMaterial({ color, vertexColors: true })
+    // Lacquered paint: a hard clear coat over a slightly metallic base. It is the
+    // reflection of the sky running over the bodywork that makes a car read as
+    // solid; flat shading made it look like a painted toy.
+    mesh.material = new THREE.MeshPhysicalMaterial({
+      color, vertexColors: true, metalness: 0.25, roughness: 0.38,
+      clearcoat: 1, clearcoatRoughness: 0.06, envMap: carEnvMap, envMapIntensity: 1.1,
+    })
+    mesh.castShadow = true
   })
+}
+
+/** A model's own material, per car (clone() shares them), with the scene's
+ *  reflections on it */
+function ownMaterial(m: THREE.Material) {
+  const own = m.clone()
+  const std = own as THREE.MeshStandardMaterial
+  if (std.isMeshStandardMaterial) {
+    std.envMap = carEnvMap
+    std.envMapIntensity = 1
+  }
+  return own
+}
+
+/** Everything on a car that is not paint: lamps as they are, glazing as dark
+ *  tinted glass, rims graphite, the rest satin black — whatever the livery had
+ *  there. See CarModelParts.keep. */
+function dressPart(m: THREE.Material, parts?: CarModelParts): THREE.Material {
+  const own = ownMaterial(m) as THREE.MeshStandardMaterial
+  if (!parts || !own.isMeshStandardMaterial || parts.keep?.test(m.name)) return own
+  if (parts.glass.test(m.name)) {
+    own.dispose()
+    return new THREE.MeshPhysicalMaterial({
+      color: 0x0b0d10, metalness: 0, roughness: 0.04, clearcoat: 1, clearcoatRoughness: 0.03,
+      envMap: carEnvMap, envMapIntensity: 1.2, side: THREE.DoubleSide,
+    })
+  }
+  if (/rim|wheel/i.test(m.name)) {
+    own.color.setHex(0x2a2c30); own.metalness = 0.75; own.roughness = 0.35
+  } else {
+    own.color.setHex(0x0c0c0d); own.roughness = Math.min(own.roughness, 0.55)
+  }
+  return own
 }
 
 export interface CarWheel {
   pivot: THREE.Object3D  // carries the steering angle (front wheels only)
-  mesh: THREE.Mesh       // spins about its own axle
+  mesh: THREE.Object3D   // spins about the axle — the joint the part hangs from
   tyre: boolean          // false for the rim and brake disc, which only turn
   front: boolean
   corner: Corner         // which of the four wheels this is
   radius: number         // world units — sets the rolling speed
   axis: 'x' | 'z'        // axle direction in model space
   spinSign: 1 | -1       // rotation direction that rolls the car forwards
-  mat: THREE.MeshLambertMaterial   // per car and wheel, so tyre temp can tint it
+  mat: THREE.MeshStandardMaterial  // per car and wheel, so tyre temp can tint it
 }
 
 // The car models name their parts "part 007" / "default3", so wheels have to be
@@ -756,16 +1036,26 @@ function prepareWheels(model: THREE.Object3D, parts?: CarModelParts) {
   const meshes: THREE.Mesh[] = []
   model.traverse(c => { const m = c as THREE.Mesh; if (m.isMesh) meshes.push(m) })
 
-  const wheelMat = new THREE.MeshLambertMaterial({ color: 0x141414 })
-  // Rims and discs turn with the tyre but keep a look of their own — the GLB's
-  // metallic materials go dark without an environment map, so they get the same
-  // flat shading as the rest of the car
-  const rimMat = new THREE.MeshLambertMaterial({ color: 0x9a9ea3 })
+  // A named wheel is several parts — sidewall, tread, rim, discs — and each has
+  // a slightly different box. Turned and steered about their own centres they
+  // drift apart in a corner and wobble as they roll; about the tyre's centre,
+  // shared by all of them, they move as one wheel.
+  const hubs = new Map<Corner, THREE.Box3>()
+  if (parts) for (const mesh of meshes) {
+    const hit = parts.corner.exec(mesh.name)
+    if (!hit || !parts.spin.test(mesh.name) || !parts.tyre.test(mesh.name) || parts.hide.test(mesh.name)) continue
+    const b = hubs.get(hit[1] as Corner) ?? new THREE.Box3()
+    hubs.set(hit[1] as Corner, b.union(new THREE.Box3().setFromObject(mesh)))
+  }
+
+  const wheelMat = new THREE.MeshStandardMaterial({ color: 0x141414, roughness: 0.9 })
+  // Rims and discs turn with the tyre but keep a look of their own: machined
+  // metal, which needs the environment map to be anything but dark grey
+  const rimMat = new THREE.MeshStandardMaterial({
+    color: 0xb4b8bd, metalness: 0.85, roughness: 0.32, envMap: carEnvMap, envMapIntensity: 1,
+  })
   for (const mesh of meshes) {
-    const mb = new THREE.Box3().setFromObject(mesh)
-    const ms = mb.getSize(new THREE.Vector3())
-    const mc = mb.getCenter(new THREE.Vector3())
-    const dia   = Math.max(ms.y, ms[lon])
+    let mb = new THREE.Box3().setFromObject(mesh)
 
     // Named model: the part list says outright which mesh is which wheel
     let named: { corner: Corner; tyre: boolean } | null = null
@@ -773,29 +1063,45 @@ function prepareWheels(model: THREE.Object3D, parts?: CarModelParts) {
       const hit = parts.corner.exec(mesh.name)
       if (!hit || !parts.spin.test(mesh.name) || parts.hide.test(mesh.name)) continue
       named = { corner: hit[1] as Corner, tyre: parts.tyre.test(mesh.name) }
-    } else {
+      const hub = hubs.get(named.corner)
+      if (hub) mb = hub
+    }
+    const ms = mb.getSize(new THREE.Vector3())
+    const mc = mb.getCenter(new THREE.Vector3())
+    const dia   = Math.max(ms.y, ms[lon])
+    if (!parts) {
       const round = Math.min(ms.y, ms[lon]) / Math.max(dia, 1e-6)
       const offLat = Math.abs(mc[lat] - mid[lat]) / Math.max(size[lat] / 2, 1e-6)
       const low    = (mc.y - box.min.y) / Math.max(size.y, 1e-6)
       if (!(round > 0.70 && dia > lonLen * 0.08 && dia < lonLen * 0.40 && offLat > 0.20 && low < 0.50)) continue
     }
 
-    const parent = mesh.parent
-    if (!parent) continue
-    // Re-home the mesh on its own centre so it spins about the axle, not the car
-    mesh.updateWorldMatrix(true, false)
-    const inMesh = mesh.worldToLocal(mc.clone())
-    mesh.geometry.translate(-inMesh.x, -inMesh.y, -inMesh.z)
-    mesh.position.set(0, 0, 0)
+    if (!mesh.parent) continue
+    // Two joints at the wheel's centre, in the car's own frame: the pivot steers
+    // about the vertical, the spinner under it rolls about the axle. The part
+    // hangs under them exactly where it was. Built in the frame of whatever node
+    // it came in, as it used to be, a model whose hubs are turned 90° — the
+    // formula car's are — steered its rims about the car's long axis instead,
+    // and they tipped over in every corner.
+    model.updateMatrixWorld(true)
     const pivot = new THREE.Group()
-    pivot.position.copy(parent.worldToLocal(mc.clone()))
-    parent.add(pivot)
-    pivot.add(mesh)
+    pivot.position.copy(model.worldToLocal(mc.clone()))
+    model.add(pivot)
+    const spinner = new THREE.Group()
+    pivot.add(spinner)
+    spinner.updateMatrixWorld(true)
+    spinner.attach(mesh)
 
-    if (Array.isArray(mesh.material)) mesh.material.forEach(m => m.dispose())
-    else if (mesh.material) mesh.material.dispose()
     const isTyre = named ? named.tyre : true
-    mesh.material = isTyre ? wheelMat : rimMat
+    if (parts?.paint && !isTyre) {
+      // A model with real materials keeps its own rims and discs
+      mesh.material = dressPart(Array.isArray(mesh.material) ? mesh.material[0] : mesh.material, parts)
+    } else {
+      if (Array.isArray(mesh.material)) mesh.material.forEach(m => m.dispose())
+      else if (mesh.material) mesh.material.dispose()
+      mesh.material = isTyre ? wheelMat : rimMat
+    }
+    mesh.castShadow = true
     // userData survives clone(), so each lap's copy is recognisable again
     mesh.userData.isWheel = true
     mesh.userData.isTyre = isTyre
@@ -831,7 +1137,12 @@ function attachNamedBrakeLights(model: THREE.Object3D, re: RegExp): CarLights {
 // light car body and you can't tell where it sits until the driver brakes
 const BRAKE_OFF = 0x7d1c1c
 const BRAKE_ON  = 0xff2b2b
-export interface CarLights { mat: THREE.MeshBasicMaterial; braking: boolean }
+export interface CarLights {
+  mat: THREE.MeshBasicMaterial
+  braking: boolean
+  /** Glows round the tail lamps at the blue hour, brighter under braking */
+  tailGlows?: THREE.Sprite[]
+}
 
 export interface LampSpot { pos: THREE.Vector3; normal: THREE.Vector3; front: boolean; width: number }
 
@@ -1158,12 +1469,15 @@ function collectWheels(model: THREE.Object3D): CarWheel[] {
     // clone() shares materials — each tyre needs its own to show its own
     // temperature. Rims and discs turn along but keep the shared material.
     const tyre = mesh.userData.isTyre !== false
-    const mat = tyre ? new THREE.MeshLambertMaterial({ color: TYRE_BASE })
-                     : (mesh.material as THREE.MeshLambertMaterial)
+    const mat = tyre ? new THREE.MeshStandardMaterial({ color: TYRE_BASE, roughness: 0.9 })
+                     : (mesh.material as THREE.MeshStandardMaterial)
     if (tyre) mesh.material = mat
+    // The part hangs from its spinner, which hangs from its pivot — see prepareWheels
+    const spinner = mesh.parent
+    if (!spinner.parent) return
     out.push({
-      pivot: mesh.parent,
-      mesh,
+      pivot: spinner.parent,
+      mesh: spinner,
       tyre,
       front: mesh.userData.wheelFront,
       corner: mesh.userData.wheelCorner,
@@ -1196,8 +1510,9 @@ function buildPlaceholderCar(scale = 1): THREE.Group {
   // Yaw first, pitch about the already-turned lateral axis — with the default
   // XYZ order the pitch would tilt about the world X axis and roll the car
   group.rotation.order = 'YXZ'
-  const body = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.55 * scale, 3.5 * scale), new THREE.MeshLambertMaterial({ color: 0x555555 }))
+  const body = new THREE.Mesh(new THREE.BoxGeometry(1.4 * scale, 0.55 * scale, 3.5 * scale), new THREE.MeshStandardMaterial({ color: 0x555555, roughness: 0.6 }))
   body.position.y = 0.35 * scale
+  body.castShadow = true
   group.add(body)
   return group
 }
@@ -1285,8 +1600,13 @@ export default function Replay3DViewer() {
   // Scene handles the weather effect needs to mutate after the scene was built
   const sceneRef   = useRef<THREE.Scene | null>(null)
   const sunRef     = useRef<THREE.DirectionalLight | null>(null)
-  const ambientRef = useRef<THREE.AmbientLight | null>(null)
-  const roadMatRef = useRef<THREE.MeshBasicMaterial | null>(null)
+  const ambientRef = useRef<THREE.HemisphereLight | null>(null)
+  const roadMatRef = useRef<THREE.MeshStandardMaterial | null>(null)
+  const skyRef = useRef<SkyDome | null>(null)
+  const hillMatsRef = useRef<THREE.MeshStandardMaterial[]>([])
+  // Which way the sunlight comes from — the light itself moves with the car, so
+  // its shadows stay sharp wherever on the circuit the camera is
+  const sunDirRef = useRef(new THREE.Vector3(0.45, 0.8, 0.35).normalize())
   // Swap the prepared colours onto the lines. In lap mode the vertex colours are
   // plain white so the material's own colour comes through unchanged.
   const applyLineMode = (mode: 'lap' | 'telemetry' | 'delta') => {
@@ -1308,33 +1628,43 @@ export default function Replay3DViewer() {
       mat.needsUpdate = true
     }
   }
-  const rainRef    = useRef<{
-    mesh: THREE.LineSegments
-    local: Float32Array      // drop offsets relative to the camera
-    world: Float32Array      // segment endpoints written each frame
-    count: number
-    fall: number             // units/s
-    streak: number           // streak length
-    dx: number; dz: number   // wind drift
-    box: number; height: number
-  } | null>(null)
+  const wetRef     = useRef(0)   // 0 dry … 1 soaked, set by the weather effect
+  const rainRef    = useRef<{ mesh: THREE.Mesh; uniforms: { uTime: { value: number } } }>(null)
   // Bumped after each scene rebuild so the weather effect can re-apply itself
   const [sceneEpoch, setSceneEpoch] = useState(0)
 
   // Pick the model from the car name: the Porsche stands in for Porsches, the
-  // formula car for open wheelers, and the Mercedes GT3 for everything else.
+  // formula car for open wheelers, the MX-5 for itself and the BMW M2, and the
+  // Mercedes GT3 for everything else.
   //
   // Per lap, not per replay: laps of two cars round the same circuit can be
   // selected together, and one model for all of them put a Mercedes body on the
   // Porsche's line.
   const modelFor = useCallback((lapKeyStr: string): CarModelSpec => {
     const { sessionId } = lapKeyStr ? parseLapKey(lapKeyStr) : { sessionId: '' }
-    const carName = sessions.find(s => s.id === sessionId)?.car ?? ''
-    if (OPEN_WHEEL_RE.test(carName)) return { url: F1_MODEL_URL, rotY: -Math.PI / 2, openWheel: true }
-    if (PORSCHE_RE.test(carName))    return { url: GT_MODEL_URL, rotY: Math.PI, openWheel: false }
-    // Already built nose at +Z with the left side at +X, so it needs no turn
-    return { url: MERC_MODEL_URL, rotY: 0, openWheel: false, parts: MERC_PARTS }
+    return modelForCar(sessions.find(s => s.id === sessionId)?.car ?? '')
   }, [sessions])
+
+  // Load the models of every car in the library ahead of time, once the app is
+  // idle, so even the first switch to another car finds its model ready
+  const libraryModels = [...new Set(sessions.map(s => modelForCar(s.car ?? '').url))].sort().join('|')
+  useEffect(() => {
+    if (!libraryModels) return
+    const urls = libraryModels.split('|')
+    let k = 0
+    // One at a time, each when the app has a moment: parsing a model holds the
+    // main thread for a while, and all of them at once would stall the replay
+    const idle = (fn: () => void) => typeof window.requestIdleCallback === 'function'
+      ? window.requestIdleCallback(fn, { timeout: 4000 })
+      : setTimeout(fn, 400)
+    let cancelled = false
+    const next = () => {
+      if (cancelled || k >= urls.length) return
+      loadCarModel(urls[k++]).catch(() => {}).finally(() => idle(next))
+    }
+    const start = window.setTimeout(() => idle(next), 1500)
+    return () => { cancelled = true; window.clearTimeout(start) }
+  }, [libraryModels])
   // What the scene has to rebuild for — the models in play, in lap order
   const modelKey = selectedLapKeys.map(k => modelFor(k).url).join('|')
 
@@ -1351,6 +1681,11 @@ export default function Replay3DViewer() {
   // animation loop to read the angles off wherever the last camera stood, so
   // taking over never jumps the view.
   const orbitRef = useRef({ yaw: 0, pitch: 0.25, radius: 0, init: false })
+  // The track camera's angles: turned with the middle mouse, kept across laps
+  // `pan` moves the point it looks at across the ground — right mouse — and
+  // `dist`/`radius` are the frame's size, which the drag needs to move the
+  // ground by as far as the mouse went
+  const trackOrbitRef = useRef({ yaw: 0.6, pitch: 0.85, panX: 0, panZ: 0, dist: 1, radius: 1, zoom: 1, metre: 1 })
   const followIdxRef = useRef(0)
   const unitsRef = useRef<UnitSystem>('metric')   // read by the animation loop
 
@@ -1358,10 +1693,44 @@ export default function Replay3DViewer() {
   const [loading, setLoading] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [playbackSpeed, setPlaybackSpeed] = useState(1)
-  // currentT drives the slider — updated every 9 frames (~7fps), all other HUD values
-  // are written directly to DOM refs to avoid React re-renders during playback
+  // currentT is where the slider was last put by hand — a pause, a scrub, a jump.
+  // While playing, the slider and the clock are written straight to the DOM like
+  // the rest of the HUD: setting this state seven times a second re-rendered the
+  // whole viewer each time, and the replay hitched with it.
   const [currentT, setCurrentT] = useState(0)
+  const sliderFillRef = useRef<HTMLDivElement | null>(null)
+  const sliderKnobRef = useRef<HTMLDivElement | null>(null)
+  const sliderInputRef = useRef<HTMLInputElement | null>(null)
+  const clockRef = useRef<HTMLSpanElement | null>(null)
+  // Frame diagnostics, shown with P: where the time of a frame goes
+  const statsRef = useRef<HTMLDivElement | null>(null)
+  const statsOnRef = useRef(false)
+  // How often the viewer re-renders, and whether extra channels are still
+  // loading — both run on the thread the replay is drawn on
+  const renderCountRef = useRef(0)
+  renderCountRef.current++
+  const loadingExtrasRef = useRef(false)
+  // The last long task the browser reported (over 50 ms, not a frame of ours)
+  const longTaskRef = useRef({ at: 0, ms: 0, name: '' })
+  // Switched off with the diagnostics (see the P key below)
+  // useEffect(() => {
+  //   if (typeof PerformanceObserver === 'undefined') return
+  //   let obs: PerformanceObserver | null = null
+  //   try {
+  //     obs = new PerformanceObserver(list => {
+  //       for (const e of list.getEntries()) {
+  //         const attribution = (e as PerformanceEntry & { attribution?: { containerType?: string; name?: string }[] }).attribution?.[0]
+  //         longTaskRef.current = { at: e.startTime + e.duration, ms: e.duration, name: attribution?.containerType || e.name }
+  //       }
+  //     })
+  //     obs.observe({ type: 'longtask', buffered: false })
+  //   } catch { /* not supported */ }
+  //   return () => obs?.disconnect()
+  // }, [])
   const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains('dark'))
+  // The app's theme, under another name for the two effects below that build
+  // and light the scene — see there for why they do not follow it directly
+  const appDark = isDark
   const [cameraMode, setCameraMode] = useState<CameraMode>('chase')
   // Whether the mouse has taken the view somewhere it cannot be put back with
   // the camera buttons — zoomed, or swung round on the free camera. Only then is
@@ -1386,6 +1755,17 @@ export default function Replay3DViewer() {
   }[]>([])
   const [hudScale, setHudScale] = useState(1)
   const [conditions, setConditions] = useState<TrackConditions | null>(null)
+  // Real track time: the scene lit for the hour the session was run at — day,
+  // the blue hour, or night — whatever the app's theme. Off, the theme decides:
+  // daylight in the light theme, the blue hour in the dark one. Remembered.
+  const [realTime, setRealTime] = useState(() => {
+    try { return localStorage.getItem('sre.realTrackTime') === '1' } catch { return false }
+  })
+  useEffect(() => {
+    try { localStorage.setItem('sre.realTrackTime', realTime ? '1' : '0') } catch { /* storage blocked */ }
+  }, [realTime])
+  const sessionHour = useMemo(() => hourOfDay(conditions?.timeOfDay), [conditions?.timeOfDay])
+  const lightPhase: LightPhase = realTime && sessionHour != null ? phaseAt(sessionHour) : appDark ? 'dusk' : 'day'
   const [weatherOpen, setWeatherOpen] = useState(true)
   // Which lap the camera follows — index into `laps`, 0 (the fastest) by default
   const [followIdx, setFollowIdx] = useState(0)
@@ -1531,7 +1911,10 @@ export default function Replay3DViewer() {
     // Only what the scene needs to appear. The rest arrives afterwards — a
     // Nordschleife lap is 26k samples, so all 33 channels at once means ~6.6 MB
     // per lap over the IPC bridge, and parsing that blocks the UI outright.
-    const CHANNELS = ['Lat', 'Lon', 'Alt', 'Speed', 'Gear', 'Throttle', 'Brake', 'SteeringWheelAngle', 'FuelLevel', 'OnPitRoad'] as const
+    // Roll comes with them rather than with the extras: the road's banking is
+    // read off it while the scene is built, and arriving afterwards it left every
+    // banked corner flat under a car leaning with it.
+    const CHANNELS = ['Lat', 'Lon', 'Alt', 'Speed', 'Gear', 'Throttle', 'Brake', 'SteeringWheelAngle', 'FuelLevel', 'OnPitRoad', 'Roll'] as const
     // Toggling laps quickly leaves several fetches in flight — without this an
     // older one can land last and overwrite the current selection's data
     let cancelled = false
@@ -1554,7 +1937,7 @@ export default function Replay3DViewer() {
                 : Promise.resolve(null)
             )
           )
-          const [latD, lonD, altD, speedD, gearD, throttleD, brakeD, steeringD, fuelD, pitD] = results
+          const [latD, lonD, altD, speedD, gearD, throttleD, brakeD, steeringD, fuelD, pitD, rollD] = results
           if (!latD || !lonD) continue
           const n = latD.samples.length
           const fill = (d: LapChannelData | null, def = 0) => d ? d.samples : new Array<number>(n).fill(def)
@@ -1570,7 +1953,9 @@ export default function Replay3DViewer() {
             fuel: fuelD ? fuelD.samples : [],
             distPct: latD.lap_dist_pct ?? [],
             // Filled in by the second pass — see the extras effect below
-            yaw: [], pitch: [], roll: [],
+            // Same samples as Lat, so no resampling — bankAlong needs them aligned
+            yaw: [], pitch: [],
+            roll: rollD && rollD.samples.length === n ? unwrapAngles(rollD.samples) : [],
             wheelSpeed: { LF: [], RF: [], LR: [], RR: [] },
             tyreTemp: { LF: [], RF: [], LR: [], RR: [] },
             tyreTempBands: {
@@ -1582,7 +1967,10 @@ export default function Replay3DViewer() {
               LR: { l: [], m: [], r: [] }, RR: { l: [], m: [], r: [] },
             },
             absActive: [],
+            vertAccel: [],
+            rideHeight: { LF: [], RF: [], LR: [], RR: [] },
             onPitRoad: pitD?.samples ?? [],
+            surface: [],
             timestamps: latD.timestamps,
           })
         } catch { /* no GPS */ }
@@ -1610,8 +1998,10 @@ export default function Replay3DViewer() {
     const wire: [string, (lap: LapReplayData, v: number[]) => void][] = [
       ['Yaw',   (l, v) => { l.yaw = v }],
       ['Pitch', (l, v) => { l.pitch = v }],
-      ['Roll',  (l, v) => { l.roll = v }],
+      ['Roll',  (l, v) => { if (!l.roll.length) l.roll = v }],
       ['BrakeABSactive', (l, v) => { l.absActive = v }],
+      ['VertAccel', (l, v) => { l.vertAccel = v }],
+      ['PlayerTrackSurfaceMaterial', (l, v) => { l.surface = v }],
     ]
     for (const c of ['LF', 'RF', 'LR', 'RR'] as Corner[]) {
       wire.push([`${c}speed`, (l, v) => { l.wheelSpeed[c] = v }])
@@ -1621,6 +2011,7 @@ export default function Replay3DViewer() {
       wire.push([`${c}wearL`, (l, v) => { l.tyreWear[c].l = v }])
       wire.push([`${c}wearM`, (l, v) => { l.tyreWear[c].m = v }])
       wire.push([`${c}wearR`, (l, v) => { l.tyreWear[c].r = v }])
+      wire.push([`${c}rideHeight`, (l, v) => { l.rideHeight[c] = v }])
     }
 
     ;(async () => {
@@ -1632,27 +2023,38 @@ export default function Replay3DViewer() {
         // Thin these out: they drive colours and flags, not motion, so one value
         // every ~0.1 s is plenty. A 26k-sample lap becomes 4k values per channel.
         const stride = Math.max(1, Math.round(lap.timestamps.length / 4000))
+        // …except the ones that set off sparks: a touchdown lasts a tenth of a
+        // second, and thinned to that it could fall between two samples
+        const fine = Math.max(1, Math.round(lap.timestamps.length / 12000))
+        loadingExtrasRef.current = true
         for (const [channel, assign] of wire) {
           if (cancelled) return
           if (!avail.has(channel)) continue
+          // Loaded with the core channels already — see CHANNELS
+          if (channel === 'Roll' && lap.roll.length) continue
           try {
             const r = await invoke<LapChannelData[]>('get_lap_channel_data',
-              { sessionId, lapNumbers: [lapNumber], channel, stride })
+              { sessionId, lapNumbers: [lapNumber], channel,
+                stride: /VertAccel|rideHeight|PlayerTrackSurface/.test(channel) ? fine : stride })
             if (cancelled) return
             // Stretch back to the core series' length so the same index works.
             // Angles have to be made continuous first: yaw steps from +pi to -pi
             // once a lap, and interpolating across that jump sweeps the car
             // through every heading in between — it flicked sideways for a
             // fraction of a second. Values beyond +-pi are fine for three.js.
-            if (r[0]) assign(lap, resample(ANGULAR.has(channel) ? unwrapAngles(r[0].samples) : r[0].samples,
-                                           lap.timestamps.length))
+            // A surface is a code, not a quantity: halfway between asphalt (2)
+            // and grass (16) is not paint, so it takes the nearest sample
+            if (r[0]) assign(lap, channel === 'PlayerTrackSurfaceMaterial'
+              ? resampleNearest(r[0].samples, lap.timestamps.length)
+              : resample(ANGULAR.has(channel) ? unwrapAngles(r[0].samples) : r[0].samples, lap.timestamps.length))
           } catch { /* channel missing or unreadable — feature stays off */ }
           // Yield between channels so the UI keeps breathing on long laps
           await new Promise(res => setTimeout(res, 0))
         }
       }
+      loadingExtrasRef.current = false
     })()
-    return () => { cancelled = true }
+    return () => { cancelled = true; loadingExtrasRef.current = false }
   }, [laps, sessions])
 
   // ── Track / weather conditions ─────────────────────────────────────────────
@@ -1718,39 +2120,119 @@ export default function Replay3DViewer() {
     const w = width || 300
     const h = height || 400
 
+    // The dark theme is the blue hour: just after sunset, a deep blue sky with
+    // the afterglow low on one side, cool soft light and long warm shadows. Dark
+    // enough to sit with the dark interface, light enough to read a line in.
+    // Every palette below that still asks isDark gets the daylight answer — the
+    // evening is made of light, not of darker paint.
+    // With real track time on, the session's hour picks it instead, and after
+    // dark it is night: the blue hour's lamps and glows, under a darker sky.
+    const blueHour = lightPhase !== 'day'
+    const night = lightPhase === 'night'
+    const isDark = false
+
     // Scene — colors adapt to light/dark mode
     const skyCol  = isDark ? SKY_DARK : SKY_LIGHT
     const gndCol  = isDark ? 0x111612 : 0x5a7d3a
-    const roadCol = isDark ? 0x26262c : 0x383840
+    // Neutral grey: lit, the old blue-grey of the unlit road turned violet
+    const roadCol = isDark ? 0x303032 : 0x3a3a3c
     const scene = new THREE.Scene()
+    hillMatsRef.current = []
     scene.background = new THREE.Color(skyCol)
-    scene.fog = new THREE.Fog(skyCol, 300, 1200)
+    scene.fog = new THREE.Fog(skyCol, 180 * tf.unitsPerMetre, 1500 * tf.unitsPerMetre)
     sceneRef.current = scene
 
     // Camera
     const camera = new THREE.PerspectiveCamera(65, w / h, 0.1, 5000)
 
     // Renderer
-    const renderer = new THREE.WebGLRenderer({ antialias: true })
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
+    // The discrete graphics card where a laptop has two
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    // The most pixels per CSS pixel the scene draws at; the animation loop lowers
+    // it when frames run slow and brings it back when there is room
+    const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 2)
+    renderer.setPixelRatio(MAX_PIXEL_RATIO)
     renderer.setSize(w, h)
+    // Film-like response: highlights roll off instead of clipping, which is most
+    // of the difference between a lit scene and a flat one
+    renderer.outputColorSpace = THREE.SRGBColorSpace
+    renderer.toneMapping = THREE.ACESFilmicToneMapping
+    renderer.toneMappingExposure = night ? 1.2 : blueHour ? 1.3 : 1.05
+    renderer.shadowMap.enabled = true
+    // PCFSoftShadowMap is deprecated in this three and falls back to this anyway
+    renderer.shadowMap.type = THREE.PCFShadowMap
     mount.appendChild(renderer.domElement)
 
-    // Lights — brighter ambient in light mode for realistic daylight feel
-    const ambient = new THREE.AmbientLight(0xffffff, isDark ? 0.55 : 1.1)
+    const envRT = buildEnvironment(renderer, blueHour)
+    carEnvMap = envRT.texture
+    // Textures made for this scene, so they go when it does
+    const ownTextures: THREE.Texture[] = []
+    const own = (t: THREE.Texture) => { ownTextures.push(t); return t }
+
+    // Light from the sky above and the grass below, rather than one flat fill:
+    // the undersides of things take on the ground's colour, the tops the sky's
+    // At the blue hour nearly all the light is the sky's — the sun is too low
+    // to light anything flat — so the fill is a bright cool blue
+    // No image-based sky light on the scene itself: sampling the blurred sky for
+    // every pixel of every tree and stretch of verge cost more frames than the
+    // shape it gave was worth. The hemisphere does that job cheaply, with the
+    // sun a touch stronger against it for depth.
+    // At night the fill is moonlit sky: dimmer and cooler, still enough to see
+    // the circuit by
+    const ambient = night ? new THREE.HemisphereLight(0x8a9ad0, 0x1c2018, 1.25)
+      : blueHour ? new THREE.HemisphereLight(0xb0c0ec, 0x3e4434, 1.9) : new THREE.HemisphereLight(
+      isDark ? 0x4a5878 : 0xcfe4ff, isDark ? 0x141a12 : 0x4f6636, isDark ? 1.0 : DAY_FILL)
     scene.add(ambient)
-    const sun = new THREE.DirectionalLight(0xffffff, isDark ? 2.2 : 3.0)
-    sun.position.set(80, 200, 80)
-    scene.add(sun)
+    const sun = new THREE.DirectionalLight(0xfff4e5, isDark ? 1.6 : DAY_SUN)
+    // Shadows only over what the camera looks at — see the animation loop, which
+    // moves the light and its target with the view. A box the size of the
+    // circuit would spread the shadow map so thin that nothing would show; one
+    // round the followed car alone ended 45 m from it, a hard line across the
+    // tarmac in plain view whenever the camera stood back or looked past it.
+    // Twice the width at twice the resolution: as sharp as before, four times
+    // the ground.
+    sun.castShadow = true
+    sun.shadow.mapSize.set(4096, 4096)
+    {
+      const R = SHADOW_HALF_M * tf.unitsPerMetre
+      const cam = sun.shadow.camera
+      cam.left = -R; cam.right = R; cam.top = R; cam.bottom = -R
+      // Deep enough for a low sun, whose light crosses the box at a shallow angle
+      cam.near = 1 * tf.unitsPerMetre; cam.far = 2 * SUN_DIST_M * tf.unitsPerMetre
+      // The bias is a fraction of that depth: at -0.0004 it moved every shadow
+      // 16 cm towards the sun, so a tyre's shadow started a hand's width away
+      // from where the tyre met the road and the car looked to hover. A few
+      // centimetres is enough with the offset along the normal doing the rest.
+      sun.shadow.bias = -0.00008
+      sun.shadow.normalBias = 0.05 * tf.unitsPerMetre
+    }
+    scene.add(sun, sun.target)
+    // Reused every frame by the animation loop to place the shadow box
+    const shadowFwd = new THREE.Vector3(), shadowCentre = new THREE.Vector3()
+    const shadowLightX = new THREE.Vector3(), shadowLightY = new THREE.Vector3()
     ambientRef.current = ambient
     sunRef.current = sun
+
+    // The sky: a dome with a hazy horizon and the sun in it, following the camera
+    const sky = buildSky(4000)
+    {
+      const c = skyColours(new THREE.Color(skyCol), isDark)
+      sky.uniforms.topColor.value.copy(c.top)
+      sky.uniforms.horizonColor.value.copy(c.horizon)
+      sky.uniforms.groundColor.value.set(isDark ? 0x0c0f0c : 0x6f7d68)
+      ;(scene.fog as THREE.Fog).color.copy(c.horizon)
+    }
+    scene.add(sky.mesh)
+    skyRef.current = sky
 
     // ── Track surface ──────────────────────────────────────────────────────
     const pLap = laps[0]
 
     // Track shape comes from the cleanest selected lap, not necessarily the first
     // one: a lap with a spin or an off would drag the road along with it
-    const sampled = laps.map(l => sampleCentreline(l, tf))
+    // The lap rides along: the road's banking is read off the same lap its shape
+    // comes from
+    const sampled = laps.map(l => ({ ...sampleCentreline(l, tf), lap: l }))
     // Pit road first, then backwards-running samples. A lap that spent time in
     // the pits shapes a worse track than one that merely had a moment, however
     // tidy the rest of it was.
@@ -1771,6 +2253,16 @@ export default function Replay3DViewer() {
     const basePts = smoothPath(
       stored ? storedCentrelinePts(stored, cleanest.pts, tf) : cleanest.pts,
       12, tf.unitsPerMetre)                              // ±12 m of track
+    smoothHeights(basePts, 15, tf.unitsPerMetre)
+    // The middle of the circuit and how far it reaches from there, for the
+    // track camera to frame all of it
+    const trackCentre = new THREE.Vector3()
+    let trackRadius = 1
+    {
+      const box = new THREE.Box3().setFromPoints(basePts)
+      box.getCenter(trackCentre)
+      trackRadius = Math.max(50 * tf.unitsPerMetre, Math.hypot(box.max.x - box.min.x, box.max.z - box.min.z) / 2)
+    }
     // Metres to world units for this track — see the *_M constants
     const M = tf.unitsPerMetre
     // Laid around the driven line the road has to be drawn wide to read at all,
@@ -1783,6 +2275,10 @@ export default function Replay3DViewer() {
     const edgePos = stored?.edgeRight ? stored.edgeRight.map(v => v * M) : null
     const edgeNeg = stored?.edgeLeft  ? stored.edgeLeft.map(v => v * M)  : null
     const perPoint = !!(edgePos && edgeNeg)
+    // How the road leans, from the car that drove it. Everything laid out across
+    // the road takes this, so a banked corner is banked under the car instead of
+    // leaving it tilted over a level surface.
+    const bank = bankAlong(basePts, cleanest.lap, tf)
     const ROAD_WIDTH = (stored ? stored.width : ROAD_WIDTH_M) * M
     // Kerbs and paint are quoted life size. Without stored geometry the road is
     // still drawn at twice size, and trim drawn life size against it would
@@ -1827,14 +2323,24 @@ export default function Replay3DViewer() {
     // count: the old constant behaved like 680 m on a big track, which averaged
     // the whole lap into one flat height.
     const IDW_SOFT = (30 * M) * (30 * M)
+    // The lowest the road surface gets at each point: on a banked stretch its low
+    // edge, which on an oval's 24° lies three metres under the centreline. The
+    // ground was kept 1.8 m under the centreline, so there it rose through the
+    // tarmac on the inside of the banking.
+    const lowRoadY = basePts.map((p, j) => {
+      const tilt = bank ? Math.abs(Math.sin(bank[j])) : 0
+      const reach = Math.max(edgePos ? edgePos[j] : ROAD_WIDTH / 2, edgeNeg ? edgeNeg[j] : ROAD_WIDTH / 2)
+      // Out past the kerb and the apron beside it, which lean with the road too
+      return p.y - (reach + 6 * M) * tilt
+    })
     const groundHeightAt = (vx: number, vz: number): number => {
       let minD2 = Infinity, closestY = 0, minNearY = Infinity
       // j+=1: find true nearest road point — j+=2 could skip odd-index nearest → wrong closestY → clipping
       for (let j = 0; j < basePts.length; j++) {
         const dx = basePts[j].x - vx, dz = basePts[j].z - vz
         const d2 = dx * dx + dz * dz
-        if (d2 < minD2) { minD2 = d2; closestY = basePts[j].y }
-        if (d2 < SHIELD_SQ) minNearY = Math.min(minNearY, basePts[j].y)
+        if (d2 < minD2) { minD2 = d2; closestY = lowRoadY[j] }
+        if (d2 < SHIELD_SQ) minNearY = Math.min(minNearY, lowRoadY[j])
       }
       // IDW with j+=2 is fine for smooth height (nearby jitter negligible)
       let totalW = 0, weightedY = 0
@@ -1884,27 +2390,45 @@ export default function Replay3DViewer() {
       tCol[vi * 3] = c.r; tCol[vi * 3 + 1] = c.g; tCol[vi * 3 + 2] = c.b
     }
     terrainGeo.setAttribute('color', new THREE.BufferAttribute(tCol, 3))
-    scene.add(new THREE.Mesh(terrainGeo, new THREE.MeshLambertMaterial({ vertexColors: true })))
+    planarUV(terrainGeo)
+    // Grass tiles every seven metres. The vertex colours still carry the big
+    // patches; the texture adds the clumps a real field has between them.
+    const grassMap = own(tiled(surfaceMaps('grass', renderer.capabilities.getMaxAnisotropy()).map, 7 * M))
+    const grassMat = new THREE.MeshStandardMaterial({ vertexColors: true, map: grassMap, roughness: 1 })
+    const terrain = new THREE.Mesh(terrainGeo, grassMat)
+    terrain.receiveShadow = true
+    scene.add(terrain)
 
     // Road surface — material kept in a ref so wet conditions can darken it
     // Asphalt rather than a flat fill. The texture repeats every few metres of
     // track; MeshLambert so it takes the scene light like everything else.
-    const roadTex = surfaceTexture('asphalt')
-    roadTex.repeat.set(1, 1 / (6 * M))       // one tile per six metres travelled
-    // Unlit, as before: the road read well and the change to a lit material only
-    // darkened it further
-    const roadMat = new THREE.MeshBasicMaterial({
-      color: roadCol, side: THREE.DoubleSide, map: roadTex,
+    // Lit, with a roughness map, so it takes the shadows of the cars and a sheen
+    // where the sun is low. The colour is lifted from the unlit days, when the
+    // same value read correctly without any light on it.
+    const asphalt = surfaceMaps('asphalt', renderer.capabilities.getMaxAnisotropy())
+    const roadMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(roadCol).multiplyScalar(isDark ? 1.5 : 1.55),
+      side: THREE.DoubleSide,
+      map: own(tiled(asphalt.map, 4 * M)),
+      roughnessMap: own(tiled(asphalt.rough!, 4 * M)),
+      roughness: 1, metalness: 0,
     })
     roadMatRef.current = roadMat
-    scene.add(new THREE.Mesh(buildRibbon(basePts,
-      perPoint ? { pos: edgePos!, neg: edgeNeg! } : ROAD_WIDTH, true), roadMat))
+    {
+      const roadGeo = buildRibbon(basePts,
+        perPoint ? { pos: edgePos!, neg: edgeNeg! } : ROAD_WIDTH, true, bank, true)
+      // Lit now, so it needs normals to be lit by
+      roadGeo.computeVertexNormals()
+      const road = new THREE.Mesh(roadGeo, roadMat)
+      road.receiveShadow = true
+      scene.add(road)
+    }
 
     // Rubber along the racing line. Built on the road's own centreline with
     // offset edges rather than as a ribbon of its own, so it can be clamped to
     // the road: a lap that runs wide would otherwise lay rubber on the grass.
     {
-      const { perp } = lateralLimits(basePts)
+      const { perp } = lateralLimits(basePts, bank)
       const off = racingLineOffsets(basePts, perp, cleanest.pts)
       const limPos = (i: number) => (edgePos ? edgePos[i] : ROAD_WIDTH / 2)
       const limNeg = (i: number) => (edgeNeg ? edgeNeg[i] : ROAD_WIDTH / 2)
@@ -1912,7 +2436,7 @@ export default function Replay3DViewer() {
         const half = widthM / 2 * M
         const pos = Array.from(basePts, (_, i) => Math.max(0, Math.min(off[i] + half, limPos(i))))
         const neg = Array.from(basePts, (_, i) => Math.max(0, Math.min(half - off[i], limNeg(i))))
-        scene.add(new THREE.Mesh(buildRibbon(basePts, { pos, neg }, true),
+        scene.add(new THREE.Mesh(buildRibbon(basePts, { pos, neg }, true, bank),
           new THREE.MeshBasicMaterial({
             color: 0x000000, transparent: true, opacity,
             side: THREE.DoubleSide, depthWrite: false,
@@ -1941,17 +2465,36 @@ export default function Replay3DViewer() {
     // centreline is sampled every few metres, and taking the height of whichever
     // sample happens to be closest is out by half that spacing times the
     // gradient — 45 cm on Spa, far more than the 12 cm the line is lifted by.
+    // And across it: the road leans with its banking, so a car a few metres off
+    // the centreline sits higher or lower than the centreline does. Taking the
+    // centreline's height left cars hovering on the low side of every cambered
+    // stretch and sunk on the high side — a low formula car most visibly.
     const roadYAt = (p: THREE.Vector3) => {
       let best = Infinity, y = p.y
-      for (let i = 0; i < basePts.length; i++) {
-        const a = basePts[i], b = basePts[(i + 1) % basePts.length]
+      const n = basePts.length
+      for (let i = 0; i < n; i++) {
+        const a = basePts[i], b = basePts[(i + 1) % n]
         const dx = b.x - a.x, dz = b.z - a.z
         const l2 = dx * dx + dz * dz
         let t = l2 ? ((p.x - a.x) * dx + (p.z - a.z) * dz) / l2 : 0
         t = Math.max(0, Math.min(1, t))
         const qx = a.x + t * dx, qz = a.z + t * dz
         const d = (p.x - qx) ** 2 + (p.z - qz) ** 2
-        if (d < best) { best = d; y = a.y + t * (b.y - a.y) }
+        if (d < best) {
+          best = d
+          // A curve through the heights either side rather than a straight
+          // line between two: straight, the gradient changed at every point of
+          // the centreline, a few metres apart, and a car felt each one as a jolt
+          const y0 = basePts[(i - 1 + n) % n].y, y1 = a.y, y2 = b.y, y3 = basePts[(i + 2) % n].y
+          y = y1 + 0.5 * t * ((y2 - y0) + t * ((2 * y0 - 5 * y1 + 4 * y2 - y3) + t * (3 * (y1 - y2) + y3 - y0)))
+          if (bank && l2) {
+            const len = Math.sqrt(l2)
+            // Same side convention as lateralLimits: perp = (-tz, 0, tx)
+            const lateral = ((p.x - qx) * -dz + (p.z - qz) * dx) / len
+            const bk = bank[i] + t * (bank[(i + 1) % n] - bank[i])
+            y += lateral * Math.tan(bk)
+          }
+        }
       }
       return y
     }
@@ -1963,9 +2506,16 @@ export default function Replay3DViewer() {
         p.y = roadYAt(p)
         lapPts.push(p)
       }
-      const geo = buildRibbon(lapPts, LINE_WIDTH, true)
+      // Closed only when the lap ends where it began. A recording that starts or
+      // stops away from the line would otherwise join its ends with a strip
+      // straight across the circuit, hanging in the air over the grass.
+      const closes = lapPts.length > 2 && lapPts[0].distanceTo(lapPts[lapPts.length - 1]) < 15 * M
+      const geo = buildRibbon(lapPts, LINE_WIDTH, closes)
       const lapMesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
         color: new THREE.Color(getLapColor(lap.colorIndex)), side: THREE.DoubleSide,
+        // The line is a mark on the view, not part of the scene: it keeps the
+        // exact lap colour instead of being graded with everything else
+        toneMapped: false,
       }))
       lapMesh.position.y = 0.18 * M
       scene.add(lapMesh)
@@ -2056,7 +2606,12 @@ export default function Replay3DViewer() {
       const d = edgeAt(sign, extra)
       return typeof d === 'number' ? d : d.slice(from, to)
     }
-    const edgeMat = new THREE.MeshBasicMaterial({ color: 0xffffff, side: THREE.DoubleSide })
+    // Biased in the depth buffer like the grid markings: two centimetres above
+    // the road is too little for the depth test to keep apart at a distance
+    const edgeMat = new THREE.MeshStandardMaterial({
+      color: 0xf2f2f2, roughness: 0.75, side: THREE.DoubleSide,
+      polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8,
+    })
     // The pit lane is deliberately not drawn. Traced from telemetry it is only
     // as complete as the laps that happened to go through the pits, and a stop
     // breaks the trace — one track came out with 40 m of it. A fragment of pit
@@ -2078,8 +2633,8 @@ export default function Replay3DViewer() {
       // grid box survived and the one closing the back did not. polygonOffset is
       // the proper answer: it biases these faces in the depth buffer rather than
       // lifting them into the air.
-      const paint = new THREE.MeshBasicMaterial({
-        color: 0xffffff, side: THREE.DoubleSide,
+      const paint = new THREE.MeshStandardMaterial({
+        color: 0xf2f2f2, roughness: 0.75, side: THREE.DoubleSide,
         polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8,
       })
       const Y = 0.05 * M
@@ -2153,7 +2708,10 @@ export default function Replay3DViewer() {
       }
       const g = new THREE.BufferGeometry()
       g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(quads), 3))
-      scene.add(new THREE.Mesh(g, paint))
+      g.computeVertexNormals()
+      const marks = new THREE.Mesh(g, paint)
+      marks.receiveShadow = true
+      scene.add(marks)
     }
 
     // Painted on the tarmac, not hovering over it: 0.25 was a quarter of a metre,
@@ -2162,8 +2720,11 @@ export default function Replay3DViewer() {
     // it on the boundary pushed half of it under the kerb.
     const lineW = EDGE_LINE_M * DETAIL * M
     for (const sign of [-1, 1]) {
-      scene.add(new THREE.Mesh(
-        buildRibbon(offsetPath(basePts, edgeAt(sign, -lineW / 2), 0.02 * M), lineW, true), edgeMat))
+      const g = buildRibbon(offsetPath(basePts, edgeAt(sign, -lineW / 2), 0.02 * M, bank), lineW, true, bank)
+      g.computeVertexNormals()
+      const line = new THREE.Mesh(g, edgeMat)
+      line.receiveShadow = true
+      scene.add(line)
     }
 
     // ── Corner detection → curbs only at corners ───────────────────────────
@@ -2220,14 +2781,21 @@ export default function Replay3DViewer() {
       }
     }
     // Helper: build alternating red/white curb from a slice of basePts, offset to one side
-    const curbRed = new THREE.MeshBasicMaterial({ color: isDark ? 0x991111 : 0xdd1111, side: THREE.DoubleSide })
-    const curbWht = new THREE.MeshBasicMaterial({ color: isDark ? 0xa8a8a8 : 0xffffff, side: THREE.DoubleSide })
+    // Painted concrete, rubbered where the tyres run over it
+    const kerbMaps = surfaceMaps('kerb', renderer.capabilities.getMaxAnisotropy())
+    const kerbMap = own(tiled(kerbMaps.map, 3 * M)), kerbRough = own(tiled(kerbMaps.rough!, 3 * M))
+    const curbRed = new THREE.MeshStandardMaterial({
+      color: isDark ? 0x8a1010 : 0xc8141a, map: kerbMap, roughnessMap: kerbRough, roughness: 1, side: THREE.DoubleSide })
+    const curbWht = new THREE.MeshStandardMaterial({
+      color: isDark ? 0x9a9a9a : 0xf0f0f0, map: kerbMap, roughnessMap: kerbRough, roughness: 1, side: THREE.DoubleSide })
     const CURB_W = CURB_W_M * DETAIL * M
     const CURB_W_OUT = CURB_W_OUT_M * DETAIL * M
     const CURB_STRIPE = CURB_STRIPE_M * DETAIL * M
     const addCurb = (from: number, to: number, side: number, width: number | number[] = CURB_W) => {
       const pts = basePts.slice(from, to)
       if (pts.length < 2) return
+      // The same stretch of banking the road under it uses
+      const bankSlice = bank ? bank.slice(from, to) : null
       // The kerb hangs off the road edge rather than being centred beside it.
       //
       // Centring it there looked equivalent but is not: in a corner, softOffset
@@ -2237,7 +2805,7 @@ export default function Replay3DViewer() {
       // and the kerb's inner edge at 3.79, so the kerb cut across the tarmac.
       // Laid on the edge itself, both are limited by the same amount and stay
       // flush whatever the corner does.
-      const strip = offsetPath(pts, edgeSlice(side, 0, from, to), 0.06 * DETAIL * M)
+      const strip = offsetPath(pts, edgeSlice(side, 0, from, to), 0.06 * DETAIL * M, bankSlice)
       const outward = typeof width === 'number'
         ? new Array(strip.length).fill(width)
         : width.slice(from, from + strip.length)
@@ -2248,9 +2816,14 @@ export default function Replay3DViewer() {
         if (i < strip.length) dist += strip[i].distanceTo(strip[i - 1])
         if (dist >= CURB_STRIPE || i === strip.length) {
           const seg = strip.slice(ss, i + 1)
-          if (seg.length > 1) scene.add(new THREE.Mesh(
-            buildRibbon(seg, { pos: w.pos.slice(ss, i + 1), neg: w.neg.slice(ss, i + 1) }, false),
-            ci % 2 === 0 ? curbRed : curbWht))
+          if (seg.length > 1) {
+            const g = buildRibbon(seg, { pos: w.pos.slice(ss, i + 1), neg: w.neg.slice(ss, i + 1) }, false,
+              bankSlice ? bankSlice.slice(ss, i + 1) : null)
+            g.computeVertexNormals()
+            const kerb = new THREE.Mesh(g, ci % 2 === 0 ? curbRed : curbWht)
+            kerb.receiveShadow = true
+            scene.add(kerb)
+          }
           ss = i; dist = 0; ci++
         }
       }
@@ -2322,6 +2895,127 @@ export default function Replay3DViewer() {
       }
     }
 
+    // ── Road wear ─────────────────────────────────────────────────────────
+    // Tarmac that has been raced on: black skid marks in pairs before the heavy
+    // stops, and patches where it has been dug up and relaid. Drawn as strips on
+    // the road itself, following its line and banking, biased in the depth
+    // buffer like the paint.
+    {
+      const wr = rng(n * 131 + 7)
+      const lerpBank = (from: number, to: number) => bank ? bank.slice(from, to) : null
+      const addStrip = (from: number, to: number, lateral: number, widthM: number, mat: THREE.Material, taper: boolean) => {
+        from = Math.max(0, from); to = Math.min(n, to)
+        if (to - from < 3) return
+        const pts = basePts.slice(from, to)
+        const bk = lerpBank(from, to)
+        const line = offsetPath(pts, lateral, 0.012 * M, bk)
+        const half = widthM / 2 * M
+        const w = line.map((_, k) => {
+          if (!taper) return half
+          const t = Math.min(k, line.length - 1 - k) / Math.max(1, line.length * 0.25)
+          return half * Math.min(1, t)
+        })
+        const g = buildRibbon(line, { pos: w, neg: w }, false, bk)
+        const m = new THREE.Mesh(g, mat)
+        m.renderOrder = 1
+        scene.add(m)
+      }
+      const decal = (opacity: number) => new THREE.MeshBasicMaterial({
+        color: 0x000000, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -6,
+      })
+      const skidMat = decal(0.28), patchMat = decal(0.14)
+      const edgeHere = (i: number, sd: number) => Math.abs(typeof edgeAt(sd) === 'number' ? edgeAt(sd) as number : (edgeAt(sd) as number[])[i])
+      for (const c of corners2) {
+        if (c.curv < 1 / 70) continue
+        const pairs = 3 + Math.floor(wr() * 4)
+        for (let p = 0; p < pairs; p++) {
+          const len = idxFor(25 + wr() * 70)
+          const endAt = c.start - idxFor(5 + wr() * 40)
+          const from = endAt - len
+          const i = Math.max(0, Math.min(n - 1, endAt))
+          // Towards the outside of the corner, where the braking line runs
+          const room = Math.min(edgeHere(i, 1), edgeHere(i, -1)) - 1.5 * M
+          const lat = (-c.side * (0.2 + wr() * 0.6) + (wr() - 0.5) * 0.3) * room
+          const track = 1.6 * M
+          addStrip(from, endAt, lat - track / 2, 0.28, skidMat, true)
+          addStrip(from + idxFor(wr() * 4), endAt, lat + track / 2, 0.28, skidMat, true)
+        }
+      }
+      // Relaid patches: a few per kilometre, some the width of a lane
+      const patches = Math.round(stepM * n / 350)
+      for (let k = 0; k < patches; k++) {
+        const i = Math.floor(wr() * n)
+        const len = idxFor(8 + wr() * 30)
+        const room = Math.min(edgeHere(i, 1), edgeHere(i, -1))
+        const widthM = 2.5 + wr() * 4
+        const lat = (wr() - 0.5) * Math.max(0, room * 2 - widthM * M)
+        addStrip(i, i + len, lat, widthM, patchMat, false)
+      }
+
+      // Marbles: the crumbs of rubber the tyres shed, swept off the racing line
+      // — outside it from the apex out, where the cars run wide, and on the
+      // inside before the turn-in. And dirt on the exits, dragged back onto the
+      // tarmac by whoever put a wheel off. Both are speckled textures on strips
+      // that fade towards their long edges, so they have no hard border.
+      const speckles = (colour: string, count: number, rMin: number, rMax: number, seed: number, tileM: number) => {
+        const cv = document.createElement('canvas')
+        cv.width = cv.height = 256
+        const c2 = cv.getContext('2d')!
+        const r = rng(seed)
+        for (let k = 0; k < count; k++) {
+          const x = r() * 256, y = r() * 256, rad = rMin + r() * (rMax - rMin)
+          c2.globalAlpha = 0.3 + r() * 0.7
+          c2.fillStyle = colour
+          // Drawn again across the edges it overlaps, so the tile repeats seamlessly
+          for (const ox of [-256, 0, 256]) for (const oy of [-256, 0, 256]) {
+            if ((ox && Math.abs(x + ox - 128) > 128 + rad) || (oy && Math.abs(y + oy - 128) > 128 + rad)) continue
+            c2.beginPath(); c2.arc(x + ox, y + oy, rad, 0, Math.PI * 2); c2.fill()
+          }
+        }
+        const t = own(new THREE.CanvasTexture(cv))
+        t.colorSpace = THREE.SRGBColorSpace
+        t.wrapS = t.wrapT = THREE.RepeatWrapping
+        t.repeat.set(1 / (tileM * M), 1 / (tileM * M))
+        t.anisotropy = renderer.capabilities.getMaxAnisotropy()
+        return t
+      }
+      // Clear at both long edges, solid across the middle; the strip's u runs
+      // from minus to plus half its width
+      const fadeAcross = (widthM: number) => {
+        const cv = document.createElement('canvas')
+        cv.width = 64; cv.height = 4
+        const c2 = cv.getContext('2d')!
+        const g = c2.createLinearGradient(0, 0, 64, 0)
+        g.addColorStop(0, '#000'); g.addColorStop(0.3, '#fff'); g.addColorStop(0.7, '#fff'); g.addColorStop(1, '#000')
+        c2.fillStyle = g; c2.fillRect(0, 0, 64, 4)
+        const t = own(new THREE.CanvasTexture(cv))
+        t.repeat.set(1 / (widthM * M), 1)
+        t.offset.set(0.5, 0)
+        return t
+      }
+      const speckleMat = (map: THREE.Texture, widthM: number, opacity: number) => new THREE.MeshBasicMaterial({
+        map, alphaMap: fadeAcross(widthM), transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide,
+        polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -6,
+      })
+      const MARBLE_W = 3.2, DIRT_W = 2.6
+      const marbleMat = speckleMat(speckles('#0b0b0b', 2200, 0.7, 2.0, n * 7 + 1, 3), MARBLE_W, 0.9)
+      const dirtMat = speckleMat(speckles('#6b5638', 900, 1.5, 6.5, n * 11 + 5, 4), DIRT_W, 0.55)
+      for (const c of corners2) {
+        if (c.curv < 1 / 160) continue
+        const out = -c.side
+        const apex = Math.max(0, Math.min(n - 1, c.apex))
+        const edgeOut = edgeHere(apex, out), edgeIn = edgeHere(apex, -out)
+        // Outside, from the apex to well past the exit
+        addStrip(c.apex, c.end + idxFor(40 + wr() * 40), out * (edgeOut - (MARBLE_W / 2 + 0.3) * M), MARBLE_W, marbleMat, true)
+        // Inside, over the approach to the turn-in
+        addStrip(c.start - idxFor(60 + wr() * 40), c.apex - idxFor(10), -out * (edgeIn - (MARBLE_W / 2 + 0.3) * M), MARBLE_W, marbleMat, true)
+        // Dirt at the exit of the tighter corners, on most of them
+        if (c.curv > 1 / 110 && wr() < 0.75)
+          addStrip(c.end - idxFor(10), c.end + idxFor(25 + wr() * 30), out * (edgeOut - (DIRT_W / 2 - 0.2) * M), DIRT_W, dirtMat, true)
+      }
+    }
+
     // ── Gravel/sand runoff areas (outside of corners only) ────────────────
     const RUNOFF_W    = RUNOFF_W_M * M
     // Per point, like the kerb it sits behind. As a single figure derived from
@@ -2347,14 +3041,16 @@ export default function Replay3DViewer() {
       geo.setAttribute('color', new THREE.BufferAttribute(buf, 3))
       return geo
     }
-    const gravelC1 = new THREE.Color(isDark ? 0x3a3020 : 0xd4b86a)
-    const gravelC2 = new THREE.Color(isDark ? 0x22180e : 0xb88840)
-    const gravelC3 = new THREE.Color(isDark ? 0x46382a : 0xe8c87a)
-    const fringeC1 = new THREE.Color(isDark ? 0x28231a : 0xb89a50)
-    const fringeC2 = new THREE.Color(isDark ? 0x161008 : 0x907030)
-    const fringeC3 = new THREE.Color(isDark ? 0x342a1e : 0xcaaa60)
-    const gravelMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
-    const fringeMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
+    // Washed-out stone rather than beach sand: lit, the old yellows glared
+    const gravelC1 = new THREE.Color(isDark ? 0x3a3326 : 0xb9a47e)
+    const gravelC2 = new THREE.Color(isDark ? 0x2a2419 : 0x9c8762)
+    const gravelC3 = new THREE.Color(isDark ? 0x463d2e : 0xcab792)
+    const fringeC1 = new THREE.Color(isDark ? 0x2c271d : 0xa08c62)
+    const fringeC2 = new THREE.Color(isDark ? 0x1a160f : 0x7c6a48)
+    const fringeC3 = new THREE.Color(isDark ? 0x362f24 : 0xb09c72)
+    const gravelMap = own(tiled(surfaceMaps('gravel', renderer.capabilities.getMaxAnisotropy()).map, 2.5 * M))
+    const gravelMat = new THREE.MeshStandardMaterial({ vertexColors: true, map: gravelMap, roughness: 1, side: THREE.DoubleSide })
+    const fringeMat = new THREE.MeshStandardMaterial({ vertexColors: true, map: grassMap, roughness: 1, side: THREE.DoubleSide })
 
     // Limits for everything that runs alongside the road, measured once on the
     // centreline: the corner radius (so a strip can't fold through a hairpin)
@@ -2364,6 +3060,16 @@ export default function Replay3DViewer() {
     // A strip between two lateral distances, following the centreline. Both
     // edges obey the limits above, so where a neighbouring section crowds in the
     // strip narrows and finally disappears rather than cutting through it.
+    // The road leans with its banking, so beside it the ground has to rise and
+    // fall with the edge it meets. Laid flat at the centreline's height, the
+    // apron stood above the tarmac on the low side of a banked corner and the
+    // grass pushed through it. Out to the edge it follows the tilt; beyond,
+    // it stays level with the edge.
+    const bankLift = (i: number, side: number, d: number) => {
+      if (!bank) return 0
+      const edgeD = Math.abs(typeof edgeAt(side) === 'number' ? edgeAt(side) as number : (edgeAt(side) as number[])[i])
+      return side * Math.min(d, edgeD) * Math.sin(bank[i])
+    }
     const sideStrip = (
       s: number, e: number, side: number,
       innerD: number | number[], outerD: number | number[],
@@ -2375,12 +3081,17 @@ export default function Replay3DViewer() {
       // fault — the trap was anchored to a fixed distance from the centreline
       // instead of to the road's own edge.
       taper = 0,
+      // Whether the outer edge takes the road's banking too. Not for a strip
+      // that ends on the terrain, which has its own height there.
+      liftOut = true,
     ) => {
       const cnt = e - s + 1
       const pos = new Float32Array(cnt * 6)
       const idx: number[] = []
       for (let k = 0; k < cnt; k++) {
-        const i = s + k
+        // Wrapped, so a strip can run on past the last point into the first and
+        // close the loop at the start line
+        const i = (s + k) % n
         const p = basePts[i], pe = baseLim.perp[i]
         const R   = side > 0 ? baseLim.posR[i] : baseLim.negR[i]
         const cap = side > 0 ? baseClear.pos[i] : baseClear.neg[i]
@@ -2396,15 +3107,20 @@ export default function Replay3DViewer() {
         const ix = p.x + pe.x * side * di, iz = p.z + pe.z * side * di
         const ox = p.x + pe.x * side * dO, oz = p.z + pe.z * side * dO
         const o = k * 6
-        pos[o]     = ix; pos[o + 1] = yIn(p, ix, iz);  pos[o + 2] = iz
-        pos[o + 3] = ox; pos[o + 4] = yOut(p, ox, oz); pos[o + 5] = oz
+        pos[o]     = ix; pos[o + 1] = yIn(p, ix, iz) + bankLift(i, side, di);  pos[o + 2] = iz
+        pos[o + 3] = ox; pos[o + 4] = yOut(p, ox, oz) + (liftOut ? bankLift(i, side, dO) : 0); pos[o + 5] = oz
         if (k < cnt - 1) { const a = k * 2, b = a + 1, c = a + 2, d = a + 3; idx.push(a, b, d, a, d, c) }
       }
       const geo = new THREE.BufferGeometry()
       geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
       geo.setIndex(idx)
       geo.computeVertexNormals()
-      return geo
+      return planarUV(geo)
+    }
+    const grounded = (geo: THREE.BufferGeometry, mat: THREE.Material) => {
+      const m = new THREE.Mesh(geo, mat)
+      m.receiveShadow = true
+      scene.add(m)
     }
 
     const addRunoff = (s: number, e: number, side: number) => {
@@ -2415,9 +3131,9 @@ export default function Replay3DViewer() {
       const inner = runoffInner(side)
       const plus = (d: number | number[], by: number): number | number[] =>
         typeof d === 'number' ? d + by : d.map(v => v + by)
-      scene.add(new THREE.Mesh(noiseRibbon(
+      grounded(noiseRibbon(
         sideStrip(s, e, side, inner, plus(inner, RUNOFF_W), gravelY, gravelY),
-        gravelC1, gravelC2, gravelC3), gravelMat))
+        gravelC1, gravelC2, gravelC3), gravelMat)
       // The fade out to grass. It used to be one flat band of darker sand, which
       // only moved the hard edge three metres further out — the eye still saw a
       // line. Colouring the two rows of vertices differently makes the strip
@@ -2440,7 +3156,7 @@ export default function Replay3DViewer() {
         }
         fringe.setAttribute('color', new THREE.BufferAttribute(col, 3))
       }
-      scene.add(new THREE.Mesh(fringe, fringeMat))
+      grounded(fringe, fringeMat)
     }
     const RUNOFF_CURV_THR = 1 / 120  // gravel only where the corner is genuinely tight
     // Collect runoff ranges per side, then merge so adjacent corners share one continuous zone
@@ -2462,15 +3178,16 @@ export default function Replay3DViewer() {
       const board = (n: number) => {
         // 256 px and a heavy face: at 128 with a normal weight the digits shrank
         // into a smeared bar as soon as the sign was any distance away
+        // Twice as wide as tall, the shape of the foam block's face
         const S = 256
         const cv = document.createElement('canvas')
-        cv.width = S; cv.height = S
+        cv.width = S * 2; cv.height = S
         const ctx = cv.getContext('2d')!
-        ctx.fillStyle = '#f4f4f4'; ctx.fillRect(0, 0, S, S)
+        ctx.fillStyle = '#f4f4f4'; ctx.fillRect(0, 0, S * 2, S)
         ctx.fillStyle = '#141414'
-        ctx.font = '900 132px system-ui, sans-serif'
+        ctx.font = '900 170px "Arial Black", "Segoe UI Black", system-ui, sans-serif'
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-        ctx.fillText(String(n), S / 2, S / 2 + 6)
+        ctx.fillText(String(n), S, S / 2 + 8)
         const tex = new THREE.CanvasTexture(cv)
         tex.colorSpace = THREE.SRGBColorSpace
         // Mipmaps are what blurred it away; anisotropy keeps it legible at an angle
@@ -2478,14 +3195,18 @@ export default function Replay3DViewer() {
         tex.minFilter = THREE.LinearFilter
         tex.magFilter = THREE.LinearFilter
         tex.anisotropy = renderer.capabilities.getMaxAnisotropy()
-        return new THREE.MeshBasicMaterial({ map: tex, side: THREE.DoubleSide })
+        return new THREE.MeshStandardMaterial({ map: tex, roughness: 0.85 })
       }
       const mats = new Map<number, THREE.Material>()
       // POST is the clearance under the board. It was 1.2 m — the height of a
       // real sign's legs — but nothing was ever drawn there, so the board simply
       // hung in mid air. Standing it on the ground is the honest fix; drawing
       // legs would be the other one.
-      const W = 0.75 * M, H = 0.75 * M, POST = 0.05 * M
+      // Foam marker blocks: a plain white block standing on the grass, the
+      // number on both broad faces so it reads from either way along the track
+      const FW = 2.0, FH = 1.0, FD = 0.45
+      const foamGeo = new THREE.BoxGeometry(FW * M, FH * M, FD * M).translate(0, FH / 2 * M, 0)
+      const foamSide = new THREE.MeshStandardMaterial({ color: 0xf0f0f0, roughness: 0.9 })
       const placed: THREE.Vector3[] = []
       // Corners that run into one another are one braking point, not several.
       // Signposting each of them put boards inside the complex, which reads as
@@ -2524,16 +3245,18 @@ export default function Replay3DViewer() {
           // groundHeightAt deliberately sits 1.8 m below the road so the terrain
           // cannot push through it — a sign taking that verbatim ends up buried.
           // Four metres from the edge the road's own height is the better guide.
-          const base = Math.max(groundHeightAt(at.x, at.z), p.y - 0.4 * M)
+          // On the verge's apron, which is the road's height beside it
+          const base = p.y - 0.16 * DETAIL * M + bankLift(i2, side, Infinity)
           if (!mats.has(dist)) mats.set(dist, board(dist))
-          const g = new THREE.PlaneGeometry(W * 2, H * 2)
-          const m = new THREE.Mesh(g, mats.get(dist)!)
-          m.position.set(at.x, base + POST + H, at.z)
-          // Face back down the track, so it is read on the way in
-          // Turned to face back down the track. Without the half turn the plane
-          // presented its back and the digits read mirrored.
-          m.rotation.y = Math.atan2(pe.x, pe.z) - Math.PI / 2
-          scene.add(m)
+          // Box faces: +x, -x, +y, -y, +z (towards the cars), -z
+          const face = mats.get(dist)!
+          const sign = new THREE.Mesh(foamGeo, [foamSide, foamSide, foamSide, foamSide, face, face])
+          // Sunk a little into the grass
+          sign.position.set(at.x, base - 0.04 * M, at.z)
+          // Turned to face back down the track, so it is read on the way in
+          sign.rotation.y = Math.atan2(pe.x, pe.z) - Math.PI / 2
+          sign.castShadow = true; sign.receiveShadow = true
+          scene.add(sign)
         }
       }
     }
@@ -2544,6 +3267,42 @@ export default function Replay3DViewer() {
       }
     }
 
+
+    // ── Barriers, tyre walls, boards, grandstands, marshals, start gantry ──
+    // Where the fence stands on each side; the woodland keeps behind it. Built
+    // before the verge, which keeps the ground level under what stands here.
+    let fenceDist: Record<string, Float64Array> | null = null
+    let videoScreens: THREE.Mesh[] = []
+    let timingBoard: TimingBoard | null = null
+    let footprints: Footprint[] = []
+    let flatTo: Record<string, Float64Array> | null = null
+    {
+      const abs = (d: number | number[], i: number) => Math.abs(typeof d === 'number' ? d : d[i])
+      ;({ fenceDist, footprints, flat: flatTo, videoScreens, timingBoard } = buildTrackside({
+        scene, pts: basePts, perp: baseLim.perp,
+        radius: { pos: baseLim.posR, neg: baseLim.negR },
+        clear: { pos: baseClear.pos, neg: baseClear.neg },
+        edge: (side, i) => abs(edgeAt(side), i),
+        gravel: side => mergeSegs(runoffSegs[String(side)]).map(g => ({ s: g.s, e: Math.min(g.e, n - 1) })),
+        gravelInner: (side, i) => abs(runoffInner(side), i),
+        gravelWidth: RUNOFF_W,
+        apronOuter: RUNOFF_INNER + RUNOFF_W + 3.5 * M,
+        kerbWidth: CURB_W,
+        curvature: curvSm,
+        corners: corners2,
+        softOffset,
+        lift: (side, i) => bankLift(i, side, Infinity),
+        terrainAt: (x, z) => groundHeightAt(x, z),
+        roadMaterial: roadMat,
+        M, dark: isDark, envMap: carEnvMap,
+        anisotropy: renderer.capabilities.getMaxAnisotropy(),
+        own,
+      }))
+    }
+
+    // Per side and point: where the verge's flat apron ends, where its slope
+    // ends and at what height — so what stands beside the road stands on it
+    const vergeProfile: Record<number, { apron: number[]; end: number[]; endY: number[] }> = {}
 
     // ── Verge: ties the road to the ground ────────────────────────────────────
     // The terrain grid samples height at vertices up to half a cell away — 50 m
@@ -2556,7 +3315,7 @@ export default function Replay3DViewer() {
     {
       const inner = RUNOFF_INNER + RUNOFF_W + 4 * M
       const outer = inner + 90 * M
-      const vergeMat = new THREE.MeshLambertMaterial({ vertexColors: true, side: THREE.DoubleSide })
+      const vergeMat = new THREE.MeshStandardMaterial({ vertexColors: true, map: grassMap, roughness: 1, side: THREE.DoubleSide })
       const c1 = new THREE.Color(gndCol)
       const c2 = new THREE.Color(isDark ? 0x1e2a18 : 0x3d5c22)
       // Same grass tones as the terrain, mottled so it doesn't read as a band
@@ -2571,17 +3330,72 @@ export default function Replay3DViewer() {
         geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
         return geo
       }
+      // Where two sections crowd each other the verges of both end at the point
+      // between them, and have to arrive there at the same height: the mean of
+      // the nearby roads, weighted hard towards the closest. The terrain grid's
+      // own height near the circuit is the lowest road less a margin, so ending
+      // on that sent the higher section's verge over a cliff.
+      const meetY = (x: number, z: number) => {
+        let sw = 0, sy = 0
+        const soft = (20 * M) ** 2
+        for (let j = 0; j < n; j += 2) {
+          const d2 = (basePts[j].x - x) ** 2 + (basePts[j].z - z) ** 2
+          const w = 1 / ((d2 + soft) * (d2 + soft))
+          sw += w; sy += basePts[j].y * w
+        }
+        return sy / sw - 0.5 * M
+      }
+      const idxOf = new Map(basePts.map((p, i) => [p, i]))
+      const ROWS = 5
       for (const side of [-1, 1]) {
-        // Flat apron from the road edge out to where the verge starts. Gravel is
-        // only laid at corners, so everywhere else this is the only thing
-        // covering the ground between tarmac and terrain. It sits half a metre
-        // below the road, which keeps the gravel and kerbs on top of it.
-        scene.add(new THREE.Mesh(paint(sideStrip(0, n - 1, side, halfW, inner,
-          p => p.y - 0.10 * DETAIL * M, p => p.y - 0.16 * DETAIL * M)), vergeMat))
-        // …and from there down to the terrain, picking up exactly the height the
-        // grid draws so the two meet flush
-        scene.add(new THREE.Mesh(paint(sideStrip(0, n - 1, side, inner, outer,
-          p => p.y - 0.16 * DETAIL * M, (_p, x, z) => groundHeightAt(x, z))), vergeMat))
+        // How far the flat apron reaches and where the slope ends, per point:
+        // the apron gives way to the slope early where there is little room, so
+        // the fall is spread over the space there is
+        const apron: number[] = [], end: number[] = [], endY: number[] = []
+        for (let i = 0; i < n; i++) {
+          const cap = side > 0 ? baseClear.pos[i] : baseClear.neg[i]
+          // The road's own edge here, which on a stored track is not the median
+          const edge = Math.abs(typeof edgeAt(side) === 'number' ? edgeAt(side) as number : (edgeAt(side) as number[])[i])
+          const room = Math.max(0, Math.min(cap, outer) - edge)
+          // Never shorter than to just past the fence, while there is room for it,
+          // so the barrier stands on the flat
+          apron[i] = edge + Math.max(2 * M, Math.min(inner - edge, Math.max(room * 0.35, Math.min(room * 0.6, CURB_W + 11 * M))))
+          // Level under a pit building or a grandstand, as far as there is room
+          const keepFlat = flatTo ? flatTo[String(side)][i] : 0
+          if (keepFlat > apron[i]) apron[i] = Math.min(keepFlat, Math.max(apron[i], Math.min(outer, cap) - 4 * M))
+          end[i] = Math.max(Math.min(outer, cap), apron[i] + 1 * M)
+          const pe = baseLim.perp[i], p = basePts[i]
+          const ex = p.x + pe.x * side * end[i], ez = p.z + pe.z * side * end[i]
+          endY[i] = cap < outer ? meetY(ex, ez) : groundHeightAt(ex, ez)
+        }
+        vergeProfile[side] = { apron, end, endY }
+        // Flat apron from the road edge. Gravel is only laid at corners, so
+        // everywhere else this is the only thing covering the ground between
+        // tarmac and terrain. It sits below the road, which keeps the gravel and
+        // kerbs on top of it.
+        // From just under the road's own edge at each point, not from the median
+        // half-width: where the road is narrower than the median that left a
+        // slot of open ground between the tarmac and the grass
+        const underEdge = basePts.map((_, i) => Math.max(0, Math.abs(typeof edgeAt(side) === 'number'
+          ? edgeAt(side) as number : (edgeAt(side) as number[])[i]) - 0.5 * M))
+        grounded(paint(sideStrip(0, n, side, underEdge, apron,
+          p => p.y - 0.10 * DETAIL * M, p => p.y - 0.16 * DETAIL * M)), vergeMat)
+        // …then the slope to the ground, in rows along an S-curve: level where
+        // it leaves the apron, level where it arrives, no crease at either end
+        for (let k = 0; k < ROWS; k++) {
+          const t0 = k / ROWS, t1 = (k + 1) / ROWS
+          const at = (t: number) => (p: THREE.Vector3) => {
+            const i = idxOf.get(p) ?? 0
+            const road = p.y - 0.16 * DETAIL * M + bankLift(i, side, Infinity)
+            const u = t * t * (3 - 2 * t)
+            // sideStrip adds the banking itself; taken back out here
+            return road + (endY[i] - road) * u - bankLift(i, side, Infinity)
+          }
+          grounded(paint(sideStrip(0, n, side,
+            apron.map((a, i) => a + (end[i] - a) * t0),
+            apron.map((a, i) => a + (end[i] - a) * t1),
+            at(t0), at(t1))), vergeMat)
+        }
       }
     }
 
@@ -2617,7 +3431,26 @@ export default function Replay3DViewer() {
       const geo = new THREE.BufferGeometry()
       geo.setAttribute('position', new THREE.BufferAttribute(pos, 3))
       geo.setIndex(idx); geo.computeVertexNormals()
-      scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide })))
+      // Forest at the foot, thinning to lighter scrub on the ridge, mottled so a
+      // hillside is not one flat colour. The fog then lays the distance over it.
+      const foot = new THREE.Color(color).lerp(new THREE.Color(isDark ? 0x0b120b : 0x2f4a26), 0.7)
+      const ridge = new THREE.Color(color).lerp(new THREE.Color(isDark ? 0x1a2218 : 0x6f8a5a), 0.5)
+      const col = new Float32Array(pos.length)
+      const tmp = new THREE.Color()
+      for (let v = 0; v < pos.length / 3; v++) {
+        const y = pos[v * 3 + 1], x = pos[v * 3], z = pos[v * 3 + 2]
+        const t = Math.max(0, Math.min(1, y / 180))
+        const mottle = (Math.sin(x * 0.05 + z * 0.03) * Math.sin(z * 0.07 - x * 0.02)) * 0.12
+        tmp.copy(foot).lerp(ridge, t).multiplyScalar(1 + mottle)
+        col[v * 3] = tmp.r; col[v * 3 + 1] = tmp.g; col[v * 3 + 2] = tmp.b
+      }
+      geo.setAttribute('color', new THREE.BufferAttribute(col, 3))
+      // Kept out of the fog, which at these distances would swallow them whole.
+      // The weather effect hazes them towards the horizon itself instead, so
+      // they stay as faint shapes behind the mist.
+      const hillMat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 1, side: THREE.DoubleSide, fog: false })
+      hillMatsRef.current.push(hillMat)
+      scene.add(new THREE.Mesh(geo, hillMat))
     }
     // Main range — large connected ridge far away
     buildMtnRing(1050, 1350, 140, t => Math.max(8,
@@ -2636,66 +3469,417 @@ export default function Replay3DViewer() {
     // Clouds, rain and fog are built by the weather effect below (they depend on
     // the session's sky/precipitation values, which arrive after the scene data)
 
-    // ── Trees ─────────────────────────────────────────────────────────────
-    const seededRand = (seed: number) => { const x = Math.sin(seed + 1) * 10000; return x - Math.floor(x) }
-    const trunkMat = new THREE.MeshLambertMaterial({ color: isDark ? 0x130a04 : 0x5c3a1e })
-    const crownMats = (isDark
-      ? [0x0d1f0a, 0x101c0d, 0x0a1808, 0x121e0f, 0x0c1a09, 0x0f1c0c]
-      : [0x2d6a1e, 0x3d7a26, 0x4a8c30, 0x3b7322, 0x527d38, 0x245c18]
-    ).map(c => new THREE.MeshLambertMaterial({ color: c }))
-    const TREE_CLEAR = halfW + TREE_CLEAR_M * M    // trees start well clear of road + runoff
-    const TREE_CLEAR_SQ = TREE_CLEAR * TREE_CLEAR
-    const tooClose = (px: number, pz: number): boolean => {
-      for (let j = 0; j < basePts.length; j++) {
-        const dx = basePts[j].x - px, dz = basePts[j].z - pz
-        if (dx * dx + dz * dz < TREE_CLEAR_SQ) return true
+    // Each block of woodland at two levels of detail; the animation loop shows
+    // one or the other by how far the camera is from it
+    const treeLods: { x: number; z: number; near: THREE.Object3D[]; far: THREE.Object3D[] }[] = []
+
+    // ── TV cameras ────────────────────────────────────────────────────────
+    // Towers just behind the fence, every couple of hundred metres, alternating
+    // sides. Placed before the woodland, and each keeps its view: the lines from
+    // the camera to the track either side of it are kept free of trees, so the
+    // shot is of the car and not of a fir.
+    const tvCamPositions: THREE.Vector3[] = []
+    const tvTowers: { x: number; z: number; base: number; top: number; face: THREE.Vector3 }[] = []
+    const tvSight: { ax: number; ay: number; az: number; bx: number; by: number; bz: number }[] = []
+    {
+      const lapM = stepM * n
+      const count = Math.max(12, Math.min(80, Math.round(lapM / 220)))
+      const reach = Math.max(4, Math.round(150 / stepM))
+      for (let c = 0; c < count; c++) {
+        const i = Math.floor((c / count) * n)
+        for (const side of c % 2 ? [1, -1] : [-1, 1]) {
+          const cap = side > 0 ? baseClear.pos[i] : baseClear.neg[i]
+          const d = (fenceDist ? fenceDist[String(side)][i] : halfW + 12 * M) + 3 * M
+          if (d > cap - 2 * M) continue
+          const p = basePts[i], pe = baseLim.perp[i]
+          const x = p.x + pe.x * side * d, z = p.z + pe.z * side * d
+          if (footprints.some(fp => onFootprint(fp, x, z, 4 * M))) continue
+          const groundY = p.y + bankLift(i, side, Infinity) - 0.14 * DETAIL * M
+          const cam = new THREE.Vector3(x, p.y + bankLift(i, side, Infinity) + (6 + (c % 3) * 1.5) * M, z)
+          tvTowers.push({ x, z, base: groundY, top: cam.y - 1.45 * M, face: new THREE.Vector3(-pe.x * side, 0, -pe.z * side) })
+          tvCamPositions.push(cam)
+          for (let k = -reach; k <= reach; k += 2) {
+            const q = basePts[(i + k + n) % n]
+            tvSight.push({ ax: cam.x, ay: cam.y, az: cam.z, bx: q.x, by: q.y + 0.8 * M, bz: q.z })
+          }
+          break
+        }
+      }
+    }
+    // The towers the cameras stand on: a scaffold of four legs with cross-bracing
+    // on every face, a deck with a handrail at the top, a roof on four corner
+    // posts over it, and the camera on its tripod looking at the track
+    {
+      const steel = new THREE.MeshStandardMaterial({ color: 0xa4aab0, metalness: 0.55, roughness: 0.45 })
+      const dark = new THREE.MeshStandardMaterial({ color: 0x1c1f23, roughness: 0.6 })
+      const deckMat = new THREE.MeshStandardMaterial({ color: 0x6d7278, roughness: 0.8 })
+      const tubes: [THREE.Vector3, THREE.Vector3, number][] = []
+      const boxes: { at: THREE.Vector3; yaw: number; size: THREE.Vector3; mat: THREE.Material }[] = []
+      const HALF = 1.0 * M, DECK = 1.5 * M
+      for (const t of tvTowers) {
+        const yaw = Math.atan2(t.face.x, t.face.z)
+        const right = new THREE.Vector3(Math.cos(yaw), 0, -Math.sin(yaw))
+        const corner = (sx: number, sz: number, y: number, half = HALF) =>
+          new THREE.Vector3(t.x + right.x * sx * half + t.face.x * sz * half, y, t.z + right.z * sx * half + t.face.z * sz * half)
+        const C = [[-1, -1], [1, -1], [1, 1], [-1, 1]]
+        const deckY = t.top
+        for (const [sx, sz] of C) tubes.push([corner(sx, sz, t.base - 0.3 * M), corner(sx, sz, deckY), 0.07 * M])
+        // Bays of three metres, braced across each face in alternating diagonals
+        const bays = Math.max(2, Math.round((deckY - t.base) / (3 * M)))
+        for (let k = 0; k <= bays; k++) {
+          const y0 = t.base + (deckY - t.base) * k / bays, y1 = t.base + (deckY - t.base) * (k + 1) / bays
+          for (let e = 0; e < 4; e++) {
+            const [ax, az] = C[e], [bx, bz] = C[(e + 1) % 4]
+            tubes.push([corner(ax, az, y0), corner(bx, bz, y0), 0.035 * M])
+            if (k < bays) tubes.push([corner(ax, az, k % 2 ? y0 : y1), corner(bx, bz, k % 2 ? y1 : y0), 0.03 * M])
+          }
+        }
+        // Deck, handrail and roof posts
+        boxes.push({ at: new THREE.Vector3(t.x, deckY, t.z), yaw, size: new THREE.Vector3(DECK * 2, 0.12 * M, DECK * 2), mat: deckMat })
+        for (let e = 0; e < 4; e++) {
+          const [ax, az] = C[e], [bx, bz] = C[(e + 1) % 4]
+          tubes.push([corner(ax, az, deckY + 1.05 * M, DECK), corner(bx, bz, deckY + 1.05 * M, DECK), 0.03 * M])
+          tubes.push([corner(ax, az, deckY, DECK), corner(ax, az, deckY + 2.5 * M, DECK), 0.045 * M])
+        }
+        boxes.push({ at: new THREE.Vector3(t.x, deckY + 2.55 * M, t.z), yaw, size: new THREE.Vector3(DECK * 2.2, 0.1 * M, DECK * 2.2), mat: dark })
+        // Tripod and camera, towards the track
+        const head = new THREE.Vector3(t.x + t.face.x * 0.5 * M, deckY + 1.45 * M, t.z + t.face.z * 0.5 * M)
+        for (let l = 0; l < 3; l++) {
+          const ang = yaw + l * (Math.PI * 2 / 3)
+          tubes.push([head.clone().setY(deckY + 1.25 * M), new THREE.Vector3(head.x + Math.sin(ang) * 0.45 * M, deckY + 0.06 * M, head.z + Math.cos(ang) * 0.45 * M), 0.02 * M])
+        }
+        boxes.push({ at: head, yaw, size: new THREE.Vector3(0.32 * M, 0.34 * M, 0.75 * M), mat: dark })
+      }
+      if (tubes.length) {
+        const up = new THREE.Vector3(0, 1, 0), dir = new THREE.Vector3(), mid = new THREE.Vector3(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), m4 = new THREE.Matrix4()
+        const inst = new THREE.InstancedMesh(new THREE.CylinderGeometry(1, 1, 1, 6), steel, tubes.length)
+        tubes.forEach(([p0, p1, r], k) => {
+          dir.subVectors(p1, p0); const len = dir.length()
+          q.setFromUnitVectors(up, dir.normalize())
+          inst.setMatrixAt(k, m4.compose(mid.addVectors(p0, p1).multiplyScalar(0.5), q, sc.set(r, len, r)))
+        })
+        inst.castShadow = true; inst.receiveShadow = true
+        inst.computeBoundingSphere()
+        scene.add(inst)
+      }
+      for (const bx of boxes) {
+        const m = new THREE.Mesh(new THREE.BoxGeometry(bx.size.x, bx.size.y, bx.size.z), bx.mat)
+        m.position.copy(bx.at)
+        m.rotation.y = bx.yaw
+        m.castShadow = true; m.receiveShadow = true
+        scene.add(m)
+      }
+    }
+
+    /** Whether a tree of this height and crown at x,z would stand in a camera's view */
+    const inCameraView = (x: number, z: number, groundY: number, h: number, crown: number) => {
+      const r = crown + 2 * M
+      for (const sl of tvSight) {
+        const dx = sl.bx - sl.ax, dz = sl.bz - sl.az
+        const l2 = dx * dx + dz * dz
+        if (!l2) continue
+        const t = Math.max(0, Math.min(1, ((x - sl.ax) * dx + (z - sl.az) * dz) / l2))
+        const ex = sl.ax + dx * t - x, ez = sl.az + dz * t - z
+        if (ex * ex + ez * ez > r * r) continue
+        // Below the treetop where the line passes it
+        if (sl.ay + (sl.by - sl.ay) * t < groundY + h) return true
       }
       return false
     }
-    let treeIdx = 0
-    for (let i = 0; i < basePts.length; i += 5) {
+
+    // ── Woodland ──────────────────────────────────────────────────────────
+    // A circuit sits in country, and most of that country is trees. They begin
+    // a few metres behind the fence — never in a gravel trap — and thicken and
+    // thin in patches, with clearings, stands of pine and stands of broadleaf.
+    // Bushes dot the grass between fence and wood, and far out a drawn treeline
+    // carries the forest on into the haze.
+    //
+    // Drawn instanced, in blocks of the map: one draw per kind per block, so a
+    // block off screen or outside the sun's shadow box is skipped whole.
+    {
+      const rand = rng(basePts.length * 7919 + 17)
+      const trackM = stepM * n
+      // Keep-out from the centreline, per point: behind the fence on either side
+      const fenceOf = (side: number, i: number) => fenceDist ? fenceDist[String(side)][i] : halfW + TREE_CLEAR_M * M
+      const keep = new Float64Array(n)
+      for (let i = 0; i < n; i++) keep[i] = Math.max(fenceOf(-1, i), fenceOf(1, i)) + 5 * M
+
+      // Stations in a coarse grid, so "is this near the circuit" looks at a few
+      // dozen of them instead of all of them — a Nordschleife has thousands
+      const CELL = 70 * M
+      const grid = new Map<string, number[]>()
+      basePts.forEach((p, i) => {
+        const key = `${Math.floor(p.x / CELL)},${Math.floor(p.z / CELL)}`
+        ;(grid.get(key) ?? grid.set(key, []).get(key)!).push(i)
+      })
+      const clearOf = (x: number, z: number, margin: (i: number) => number) => {
+        const cx = Math.floor(x / CELL), cz = Math.floor(z / CELL)
+        for (let gx = cx - 1; gx <= cx + 1; gx++) for (let gz = cz - 1; gz <= cz + 1; gz++) {
+          const list = grid.get(`${gx},${gz}`)
+          if (!list) continue
+          for (const j of list) {
+            const dx = basePts[j].x - x, dz = basePts[j].z - z
+            const m = margin(j)
+            if (dx * dx + dz * dz < m * m) return false
+          }
+        }
+        return true
+      }
+
+      // Patchy woodland: value noise over the map, in metres
+      const hash = (ix: number, iz: number) => { const h = Math.sin(ix * 127.1 + iz * 311.7) * 43758.5453; return h - Math.floor(h) }
+      const vnoise = (x: number, z: number) => {
+        const ix = Math.floor(x), iz = Math.floor(z), fx = x - ix, fz = z - iz
+        const sx = fx * fx * (3 - 2 * fx), sz = fz * fz * (3 - 2 * fz)
+        const a = hash(ix, iz) + (hash(ix + 1, iz) - hash(ix, iz)) * sx
+        const b = hash(ix, iz + 1) + (hash(ix + 1, iz + 1) - hash(ix, iz + 1)) * sx
+        return a + (b - a) * sz
+      }
+      const woodland = (x: number, z: number) => {
+        const xm = x / M, zm = z / M
+        const f = vnoise(xm / 220, zm / 220) * 0.55 + vnoise(xm / 80 + 9, zm / 80) * 0.3 + vnoise(xm / 30, zm / 30 + 4) * 0.15
+        const t = Math.max(0, Math.min(1, (f - 0.3) / 0.35))
+        return t * t * (3 - 2 * t)
+      }
+      const pineShare = (x: number, z: number) => 0.08 + 0.5 * vnoise(x / M / 350 + 3, z / M / 350 + 7)
+
+      // The ground a tree stands on: the verge beside the road, the terrain
+      // further out, and the slope the verge makes between the two
+      // The verge's own profile, apron then S-curve slope — see the verge above
+      const groundAt = (i: number, side: number, d: number, x: number, z: number) => {
+        const road = basePts[i].y - 0.16 * DETAIL * M + bankLift(i, side, Infinity)
+        const vp = vergeProfile[side]
+        if (!vp || d <= vp.apron[i]) return road
+        if (d >= vp.end[i]) return vp.end[i] < RUNOFF_INNER + RUNOFF_W + 94 * M ? vp.endY[i] : groundHeightAt(x, z)
+        const t = (d - vp.apron[i]) / Math.max(1e-6, vp.end[i] - vp.apron[i])
+        return road + (vp.endY[i] - road) * t * t * (3 - 2 * t)
+      }
+
+      type Tree = { x: number; y: number; z: number; h: number; kind: number; turn: number; tint: number; bush: boolean }
+      const trees: Tree[] = []
+      const LIMIT = 790
+      const plant = (i: number, side: number, d: number, along: number, bush: boolean, prob: number) => {
+        if (rand() > prob) return
+        const p = basePts[i], pe = baseLim.perp[i]
+        const R = side > 0 ? baseLim.posR[i] : baseLim.negR[i]
+        const cap = side > 0 ? baseClear.pos[i] : baseClear.neg[i]
+        const dd = Math.min(softOffset(d, R), cap)
+        if (dd < d * 0.8) return                          // folded into a corner, or another section
+        const tx = baseLim.perp[i].z, tz = -baseLim.perp[i].x
+        const x = p.x + pe.x * side * dd + tx * along, z = p.z + pe.z * side * dd + tz * along
+        if (Math.abs(x) > LIMIT || Math.abs(z) > LIMIT) return
+        // Which model: spruce in the pine stands, birch here and there among
+        // the broadleaf, bushes (-1) where asked
+        const pine = rand() < pineShare(x, z)
+        const birch = !pine && rand() < 0.18
+        const kind = bush ? -1 : pine ? 5 + Math.floor(rand() * 2) : birch ? 3 + Math.floor(rand() * 2) : Math.floor(rand() * 3)
+        const h = bush ? (1.4 + rand() * 1.6) * M
+          : (pine ? 16 + rand() * 14 : birch ? 14 + rand() * 8 : 13 + rand() * 11) * M
+        // How far the crown reaches out from the trunk, for this size of this
+        // species. A fixed gap behind the fence let a big beech's branches, ten
+        // metres out, through the wire.
+        const crown = h * (bush ? 1.1 : pine ? 0.42 : birch ? 0.35 : 0.5)
+        const margin = (j: number) => Math.max(fenceOf(-1, j), fenceOf(1, j)) + crown + 1 * M
+        if (!clearOf(x, z, margin)) return
+        // Nor in a grandstand or a marshal's hut
+        if (footprints.some(fp => onFootprint(fp, x, z, crown + 1 * M))) return
+        // Bushes sit down in the grass; trees root a little into it
+        const y = groundAt(i, side, dd, x, z) - (bush ? 0.25 * h : 0.4 * M)
+        if (!bush && inCameraView(x, z, y, h, crown)) return
+        trees.push({ x, z, h, bush, turn: rand() * Math.PI * 2, tint: rand(), kind, y })
+      }
+
+      // Spacing grows with the lap, so the Nordschleife does not grow a
+      // million trees
+      const SPACE_M = Math.max(10, Math.min(16, trackM / 1200))
+      const everyI = Math.max(1, Math.round(SPACE_M / stepM))
+      for (let i = 0; i < n; i += everyI) {
+        for (const side of [-1, 1]) {
+          const base = keep[i]
+          const probe = basePts[i].clone().addScaledVector(baseLim.perp[i], side * (base + 40 * M))
+          const dense = woodland(probe.x, probe.z)
+          // The wood: close in, where it hides the empty ground
+          for (let d = base + 1 * M; d < base + 120 * M; d += SPACE_M * M)
+            plant(i, side, d + (rand() - 0.5) * 0.8 * SPACE_M * M, (rand() - 0.5) * SPACE_M * M, false,
+              0.06 + 0.9 * dense)
+          // Thinner further out, towards the treeline
+          for (let d = base + 120 * M; d < base + 260 * M; d += SPACE_M * 1.8 * M)
+            plant(i, side, d + (rand() - 0.5) * SPACE_M * M, (rand() - 0.5) * SPACE_M * 1.8 * M, false,
+              0.04 + 0.55 * dense)
+          // Bushes between the fence and the wood
+          const fence = fenceOf(side, i)
+          for (let d = fence + 3 * M; d < base + 25 * M; d += 7 * M)
+            plant(i, side, d + (rand() - 0.5) * 4 * M, (rand() - 0.5) * SPACE_M * M, true, 0.1 + 0.25 * dense)
+        }
+      }
+
+      const models = treeModels()
+      const bushGeo = bushGeometry()
+      // Leaves on transparent cards, swaying in the session's wind, their cover
+      // held up at a distance — see foliageMaterial. The shadow pass gets a
+      // material of its own so the shadows sway and have holes too.
+      const foliageTex = foliageTextures(renderer.capabilities.getMaxAnisotropy())
+      const leafMat = foliageMaterial(foliageTex.leaves, 0.45)
+      const needleMat = foliageMaterial(foliageTex.needles, 0.35)
+      const barkMap = own(barkTexture().clone())
+      barkMap.needsUpdate = true
+      // The colour is in the wood itself, per species: brown, dark brown, birch white
+      const woodMat = woodMaterial(barkMap)
+      // A few trees already turning, so a wood is not one flat green
+      const turning = [0xb4a444, 0xa87a3a, 0x9aa03c]
+      // Lighter than the trees are meant to look: the leaf texture itself is grey
+      const palettes: Record<TreeModel['kind'] | 'bush', number[]> = {
+        broadleaf: [0x6a9a3c, 0x5a8a32, 0x78a646, 0x4d7c30],
+        birch: [0x8fb04a, 0x9cbc56, 0x84a844],
+        spruce: [0x5f8f4e, 0x557f46, 0x6a9a58],
+        bush: [0x5e8c36, 0x6b963e, 0x557f30],
+      }
+      const BLOCK = 250 * M
+      const blocks = new Map<string, Tree[]>()
+      for (const t of trees) {
+        const key = `${Math.floor(t.x / BLOCK)},${Math.floor(t.z / BLOCK)}`
+        ;(blocks.get(key) ?? blocks.set(key, []).get(key)!).push(t)
+      }
+      const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3()
+      const at = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0), col = new THREE.Color()
+      const instanced = (geo: THREE.BufferGeometry, mat: { material: THREE.Material; depth: THREE.Material },
+        list: Tree[], colour: ((t: Tree) => THREE.Color) | null, shadow: boolean) => {
+        const inst = new THREE.InstancedMesh(geo, mat.material, list.length)
+        inst.customDepthMaterial = mat.depth
+        list.forEach((t, k) => {
+          q.setFromAxisAngle(up, t.turn)
+          const w = t.kind < 0 ? t.h * 1.6 : t.h * (0.9 + t.tint * 0.25)
+          sc.set(w, t.h, w)
+          at.set(t.x, t.y, t.z)
+          inst.setMatrixAt(k, mtx.compose(at, q, sc))
+          if (colour) inst.setColorAt(k, colour(t))
+        })
+        inst.castShadow = shadow
+        inst.receiveShadow = true
+        inst.computeBoundingSphere()
+        scene.add(inst)
+        return inst
+      }
+      for (const list of blocks.values()) {
+        let cx = 0, cz = 0
+        for (const t of list) { cx += t.x; cz += t.z }
+        const lod = { x: cx / list.length, z: cz / list.length, near: [] as THREE.Object3D[], far: [] as THREE.Object3D[] }
+        for (let kind = -1; kind < models.length; kind++) {
+          const mine = list.filter(t => t.kind === kind)
+          if (!mine.length) continue
+          const species: TreeModel['kind'] | 'bush' = kind < 0 ? 'bush' : models[kind].kind
+          const colour = (t: Tree) => {
+            const pal = species === 'broadleaf' && t.tint > 0.93 ? turning : palettes[species]
+            return col.set(pal[Math.floor(t.tint * 97) % pal.length]).multiplyScalar(0.85 + t.tint * 0.3)
+          }
+          const leafM = species === 'spruce' ? needleMat : leafMat
+          if (kind < 0) {
+            // Bushes are small enough to keep one level of detail
+            lod.near.push(instanced(bushGeo, leafM, mine, colour, true))
+            continue
+          }
+          const m = models[kind]
+          lod.near.push(instanced(m.near.wood, woodMat, mine, null, true), instanced(m.near.leaf, leafM, mine, colour, true))
+          lod.far.push(instanced(m.far.wood, woodMat, mine, null, false), instanced(m.far.leaf, leafM, mine, colour, false))
+        }
+        treeLods.push(lod)
+      }
+
+      // Shade on the ground under every tree
+      {
+        const standing = trees.filter(t => !t.bush)
+        if (standing.length) {
+          const g = new THREE.PlaneGeometry(1, 1)
+          g.rotateX(-Math.PI / 2)
+          const shade = new THREE.InstancedMesh(g, new THREE.MeshBasicMaterial({
+            map: groundShadeTexture(), color: 0x000000, transparent: true, depthWrite: false,
+            polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -4,
+          }), standing.length)
+          standing.forEach((t, k) => {
+            const w = t.h * (t.kind >= 5 ? 0.55 : 0.8)
+            shade.setMatrixAt(k, mtx.compose(at.set(t.x, t.y + 0.45 * M, t.z), q.identity(), sc.set(w, 1, w)))
+          })
+          shade.computeBoundingSphere()
+          scene.add(shade)
+        }
+      }
+
+      // The treeline beyond: a drawn strip of forest well out on either side,
+      // broken wherever it would come near another part of the circuit
+      const edgeTex = own(forestEdgeTexture().clone())
+      edgeTex.needsUpdate = true
+      const edgeMat = new THREE.MeshStandardMaterial({
+        map: edgeTex, alphaTest: 0.5, side: THREE.DoubleSide, roughness: 1,
+        color: isDark ? 0x8a9a88 : 0xcfdccb,
+      })
+      const EDGE_H = 26 * M, EDGE_TILE = 70 * M
+      const step = Math.max(1, Math.round(12 / stepM))
       for (const side of [-1, 1]) {
-        if (seededRand(i * 17 + side * 5) < 0.42) continue
-        const prev = basePts[Math.max(0, i - 1)]
-        const next = basePts[Math.min(basePts.length - 1, i + 1)]
-        const tan  = new THREE.Vector3().subVectors(next, prev).normalize()
-        const perp = new THREE.Vector3(-tan.z, 0, tan.x)
-        const lateral = (32 + seededRand(i * 11 + side * 7) * 60) * M
-        const fwdJitter = (seededRand(i * 23 + side) - 0.5) * 14 * M
-        const treeH = (TREE_MIN_M + seededRand(i * 19 + side * 3) * (TREE_MAX_M - TREE_MIN_M)) * M
-        const pos = basePts[i].clone().addScaledVector(perp, side * lateral).addScaledVector(tan, fwdJitter)
-        if (tooClose(pos.x, pos.z)) continue
-        // Same height rule the ground uses, so trees stand on it rather than in it
-        pos.y = groundHeightAt(pos.x, pos.z)
-        const trunkH = treeH * 0.32
-        const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.35 * M, 0.55 * M, trunkH, 5), trunkMat)
-        trunk.position.set(pos.x, pos.y + trunkH / 2, pos.z)
-        scene.add(trunk)
-        const crown = new THREE.Mesh(new THREE.ConeGeometry(treeH * 0.40, treeH * 0.78, 6), crownMats[treeIdx % crownMats.length])
-        crown.position.set(pos.x, pos.y + trunkH + treeH * 0.32, pos.z)
-        scene.add(crown)
-        treeIdx++
+        let run: THREE.Vector3[] = []
+        const flush = () => {
+          if (run.length > 3) {
+            const pos: number[] = [], uv: number[] = [], idx: number[] = []
+            let along = 0
+            run.forEach((p, k) => {
+              if (k > 0) along += p.distanceTo(run[k - 1])
+              pos.push(p.x, p.y - 2 * M, p.z, p.x, p.y + EDGE_H, p.z)
+              uv.push(along / EDGE_TILE, 0, along / EDGE_TILE, 1)
+              if (k < run.length - 1) { const a = k * 2; idx.push(a, a + 1, a + 3, a, a + 3, a + 2) }
+            })
+            const g = new THREE.BufferGeometry()
+            g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3))
+            g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
+            g.setIndex(idx)
+            g.computeVertexNormals()
+            scene.add(new THREE.Mesh(g, edgeMat))
+          }
+          run = []
+        }
+        for (let i = 0; i <= n; i += step) {
+          const k = i % n
+          const d = keep[k] + 270 * M
+          const R = side > 0 ? baseLim.posR[k] : baseLim.negR[k]
+          const cap = side > 0 ? baseClear.pos[k] : baseClear.neg[k]
+          const dd = softOffset(d, R)
+          const p = basePts[k], pe = baseLim.perp[k]
+          const x = p.x + pe.x * side * dd, z = p.z + pe.z * side * dd
+          const ok = dd <= cap && dd > d * 0.85 && Math.abs(x) < LIMIT && Math.abs(z) < LIMIT
+            && clearOf(x, z, j => keep[j] + 60 * M)
+          if (!ok) { flush(); continue }
+          const prev = run[run.length - 1]
+          // A jump means the offset folded somewhere; start again rather than
+          // drawing a wall across the gap
+          if (prev && Math.hypot(prev.x - x, prev.z - z) > 40 * M) flush()
+          run.push(new THREE.Vector3(x, groundAt(k, side, dd, x, z), z))
+        }
+        flush()
       }
     }
 
     // ── Tyre smoke ────────────────────────────────────────────────────────
-    // A shared pool of billboards. Locking or spinning wheels spawn one at the
-    // contact patch; it drifts up, grows and fades. Recycled oldest-first so the
-    // count is fixed no matter how long the lock lasts.
-    const SMOKE_MAX = 90
-    const smokeGeo = new THREE.PlaneGeometry(1, 1)
-    const smokeMat = new THREE.MeshBasicMaterial({
-      color: 0xd8d8d8, transparent: true, opacity: 0, depthWrite: false,
-    })
-    type Puff = { mesh: THREE.Mesh; mat: THREE.MeshBasicMaterial; life: number; max: number; size: number; vy: number }
+    // A shared pool of billboards. Locking or spinning wheels spawn soft wisps at
+    // the contact patch; each swells, rises, drifts and fades. Recycled
+    // oldest-first so the count is fixed no matter how long the lock lasts.
+    // They live on replay time: paused, the smoke hangs where it is; at a
+    // quarter speed it billows at a quarter speed.
+    const SMOKE_MAX = 160
+    const smokeMaps = smokeTextures()
+    type Puff = {
+      sprite: THREE.Sprite; mat: THREE.SpriteMaterial
+      life: number; max: number; size: number; vy: number; vx: number; vz: number; spin: number; alpha: number
+    }
     const puffs: Puff[] = []
     for (let i = 0; i < SMOKE_MAX; i++) {
-      const mat = smokeMat.clone()
-      const mesh = new THREE.Mesh(smokeGeo, mat)
-      mesh.visible = false
-      mesh.frustumCulled = false
-      scene.add(mesh)
-      puffs.push({ mesh, mat, life: 0, max: 1, size: 1, vy: 0 })
+      const mat = new THREE.SpriteMaterial({
+        map: smokeMaps[i % smokeMaps.length], color: isDark ? 0x9aa0a8 : 0xe6e8ea,
+        transparent: true, opacity: 0, depthWrite: false,
+      })
+      const sprite = new THREE.Sprite(mat)
+      sprite.visible = false
+      sprite.frustumCulled = false
+      sprite.renderOrder = 2
+      scene.add(sprite)
+      puffs.push({ sprite, mat, life: 0, max: 1, size: 1, vy: 0, vx: 0, vz: 0, spin: 0, alpha: 0 })
     }
     let puffNext = 0
     let frameNow = 0            // animate() stamps this each frame
@@ -2703,49 +3887,326 @@ export default function Replay3DViewer() {
     // Throttled per wheel so one long lock doesn't burn the whole pool at 60 fps
     const lastPuff: number[][] = laps.map(() => [0, 0, 0, 0])
     const CORNER_IDX: Record<Corner, number> = { LF: 0, RF: 1, LR: 2, RR: 3 }
-    const puffSmoke = (li: number, w: CarWheel, strength: number) => {
+    // Smoke from a locking or spinning tyre — or, with `spray`, the mist a tyre
+    // throws up off a wet track: paler, bigger, thinner and gone sooner
+    // `kind`: tyre smoke; spray off a wet track; dust out of gravel, sand or
+    // dirt; or the thinner, browner haze thrown off grass
+    const puffSmoke = (li: number, w: CarWheel, strength: number, kind: 'smoke' | 'spray' | 'dust' | 'grass' = 'smoke') => {
+      const spray = kind === 'spray'
       const slot = CORNER_IDX[w.corner]
-      if (frameNow - lastPuff[li][slot] < 45) return    // ~22 puffs/s per wheel
+      const every = spray ? 70 : kind === 'dust' ? 45 : kind === 'grass' ? 80 : 55
+      if (frameNow - lastPuff[li][slot] < every / Math.max(0.25, speedRef.current)) return
       lastPuff[li][slot] = frameNow
       w.mesh.getWorldPosition(puffPos)
       const p = puffs[puffNext]
       puffNext = (puffNext + 1) % SMOKE_MAX
-      p.mesh.position.copy(puffPos)
-      p.mesh.position.y -= w.radius * 0.8               // down at the contact patch
+      const jitter = w.radius * 0.6
+      p.sprite.position.set(
+        puffPos.x + (Math.random() - 0.5) * jitter,
+        puffPos.y - w.radius * 0.5,
+        puffPos.z + (Math.random() - 0.5) * jitter)
       p.life = 0
-      p.max = 0.5 + strength * 0.7                      // seconds
-      p.size = w.radius * (0.9 + strength * 1.6)
-      p.vy = 0.6 + strength * 1.2
-      p.mesh.visible = true
-      p.mat.opacity = 0.30 + strength * 0.28
-      p.mesh.scale.setScalar(p.size)
+      p.max = 0.9 + strength * 1.6 + Math.random() * 0.5          // seconds
+      p.size = w.radius * (1.4 + strength * 2.2)
+      p.vy = (0.25 + strength * 0.5 + Math.random() * 0.2) * M     // metres a second, upward
+      p.vx = (Math.random() - 0.5) * 0.8 * M
+      p.vz = (Math.random() - 0.5) * 0.8 * M
+      p.spin = (Math.random() - 0.5) * 0.8
+      p.mat.rotation = Math.random() * Math.PI * 2
+      p.alpha = 0.4 + strength * 0.45
+      p.mat.color.setHex(0xe6e8ea)
+      if (spray) {
+        p.max = 0.5 + strength * 0.6 + Math.random() * 0.3
+        p.size = w.radius * (2.4 + strength * 3)
+        p.vy = (0.4 + Math.random() * 0.4) * M
+        p.alpha = 0.1 + strength * 0.2
+        p.mat.color.setHex(0xd4dbe2)
+      } else if (kind === 'dust' || kind === 'grass') {
+        // Heavier than smoke: it billows out low and wide, rises slowly and hangs
+        p.max = 1.4 + strength * 2 + Math.random() * 0.6
+        p.size = w.radius * (2.2 + strength * 3.5) * (kind === 'grass' ? 0.8 : 1)
+        p.vy = (0.2 + Math.random() * 0.35) * M
+        p.vx = (Math.random() - 0.5) * 1.6 * M
+        p.vz = (Math.random() - 0.5) * 1.6 * M
+        p.alpha = (kind === 'grass' ? 0.2 : 0.38) + strength * 0.3
+        p.mat.color.setHex(kind === 'grass' ? 0xa39c72 : 0xc4ad88)
+      }
+      p.mat.opacity = 0
+      p.sprite.scale.setScalar(p.size)
+      p.sprite.visible = true
     }
+
+    // ── Sparks ────────────────────────────────────────────────────────────
+    // The floor on the road. Each spark is a glowing head and a streak behind it,
+    // thrown back and up from under the car, falling, skipping off the tarmac and
+    // burning out within half a second. Additive and exempt from the tone
+    // mapping, so they glow against a dark car rather than going grey.
+    const SPARK_MAX = 500
+    const spark = {
+      pos: new Float32Array(SPARK_MAX * 3), vel: new Float32Array(SPARK_MAX * 3),
+      life: new Float32Array(SPARK_MAX).fill(1), max: new Float32Array(SPARK_MAX).fill(1),
+      floor: new Float32Array(SPARK_MAX), next: 0,
+    }
+    const sparkHeads = new THREE.BufferGeometry()
+    const headPos = new Float32Array(SPARK_MAX * 3), headCol = new Float32Array(SPARK_MAX * 3)
+    sparkHeads.setAttribute('position', new THREE.BufferAttribute(headPos, 3).setUsage(THREE.DynamicDrawUsage))
+    sparkHeads.setAttribute('color', new THREE.BufferAttribute(headCol, 3).setUsage(THREE.DynamicDrawUsage))
+    const sparkTrails = new THREE.BufferGeometry()
+    const trailPos = new Float32Array(SPARK_MAX * 6), trailCol = new Float32Array(SPARK_MAX * 6)
+    sparkTrails.setAttribute('position', new THREE.BufferAttribute(trailPos, 3).setUsage(THREE.DynamicDrawUsage))
+    sparkTrails.setAttribute('color', new THREE.BufferAttribute(trailCol, 3).setUsage(THREE.DynamicDrawUsage))
+    const glow = {
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      vertexColors: true, toneMapped: false,
+    } as const
+    const headsMesh = new THREE.Points(sparkHeads, new THREE.PointsMaterial({
+      ...glow, map: sparkTexture(), size: 0.22 * M, sizeAttenuation: true,
+    }))
+    const trailsMesh = new THREE.LineSegments(sparkTrails, new THREE.LineBasicMaterial({ ...glow }))
+    for (const m of [headsMesh, trailsMesh]) { m.frustumCulled = false; m.renderOrder = 3; scene.add(m) }
+    let sparksLive = false
+    const sparkCarry = laps.map(() => 0)          // fractional sparks carried between frames
+    // `along` places the source: +1 under the nose, -1 under the tail, 0 between
+    const emitSparks = (li: number, car: THREE.Object3D, speedMs: number, along: number, strength: number, dtS: number) => {
+      const fwdX = Math.sin(car.rotation.y), fwdZ = Math.cos(car.rotation.y)
+      sparkCarry[li] += (40 + 260 * strength) * dtS
+      const count = Math.floor(sparkCarry[li])
+      sparkCarry[li] -= count
+      for (let k = 0; k < count; k++) {
+        const i = spark.next
+        spark.next = (spark.next + 1) % SPARK_MAX
+        const side = (Math.random() - 0.5) * 1.4 * M
+        const o = i * 3
+        spark.pos[o]     = car.position.x + fwdX * along * 1.7 * M + fwdZ * side
+        spark.pos[o + 1] = car.position.y + 0.03 * M
+        spark.pos[o + 2] = car.position.z + fwdZ * along * 1.7 * M - fwdX * side
+        spark.floor[i] = car.position.y
+        // Scraped off a road the car is sliding over: they leave slower than the
+        // car, so from the car's point of view they stream out behind it
+        const carry = speedMs * (0.35 + Math.random() * 0.45)
+        const spread = (Math.random() - 0.5) * 5
+        spark.vel[o]     = (fwdX * carry + fwdZ * spread) * M
+        spark.vel[o + 1] = (0.8 + Math.random() * 3.2 * (0.5 + strength)) * M
+        spark.vel[o + 2] = (fwdZ * carry - fwdX * spread) * M
+        spark.life[i] = 0
+        spark.max[i] = 0.18 + Math.random() * 0.35
+      }
+      if (count) sparksLive = true
+    }
+    const hot = new THREE.Color(1.0, 0.95, 0.75), cool = new THREE.Color(1.0, 0.35, 0.05)
+    const stepSparks = (dtS: number) => {
+      if (!sparksLive || dtS === 0) return
+      let alive = 0
+      const g = 9.81 * M
+      for (let i = 0; i < SPARK_MAX; i++) {
+        const o = i * 3, o2 = i * 6
+        if (spark.life[i] >= spark.max[i]) {
+          headCol[o] = headCol[o + 1] = headCol[o + 2] = 0
+          trailCol.fill(0, o2, o2 + 6)
+          continue
+        }
+        alive++
+        spark.life[i] += dtS
+        spark.vel[o + 1] -= g * dtS
+        spark.pos[o] += spark.vel[o] * dtS
+        spark.pos[o + 1] += spark.vel[o + 1] * dtS
+        spark.pos[o + 2] += spark.vel[o + 2] * dtS
+        // Skip off the tarmac, losing most of the bounce and some of the speed
+        if (spark.pos[o + 1] < spark.floor[i] && spark.vel[o + 1] < 0) {
+          spark.pos[o + 1] = spark.floor[i]
+          spark.vel[o + 1] *= -0.35
+          spark.vel[o] *= 0.7; spark.vel[o + 2] *= 0.7
+        }
+        const k = Math.min(1, spark.life[i] / spark.max[i])
+        const fade = 1 - k
+        const cr = hot.r + (cool.r - hot.r) * k, cg = hot.g + (cool.g - hot.g) * k, cb = hot.b + (cool.b - hot.b) * k
+        headPos[o] = spark.pos[o]; headPos[o + 1] = spark.pos[o + 1]; headPos[o + 2] = spark.pos[o + 2]
+        headCol[o] = cr * fade; headCol[o + 1] = cg * fade; headCol[o + 2] = cb * fade
+        // The streak is where the spark was a few hundredths of a second ago
+        const tail = 0.025
+        trailPos[o2] = spark.pos[o]; trailPos[o2 + 1] = spark.pos[o + 1]; trailPos[o2 + 2] = spark.pos[o + 2]
+        trailPos[o2 + 3] = spark.pos[o] - spark.vel[o] * tail
+        trailPos[o2 + 4] = spark.pos[o + 1] - spark.vel[o + 1] * tail
+        trailPos[o2 + 5] = spark.pos[o + 2] - spark.vel[o + 2] * tail
+        trailCol[o2] = cr * fade; trailCol[o2 + 1] = cg * fade; trailCol[o2 + 2] = cb * fade
+        trailCol[o2 + 3] = cr * fade * 0.2; trailCol[o2 + 4] = cg * fade * 0.1; trailCol[o2 + 5] = 0
+      }
+      for (const geo of [sparkHeads, sparkTrails]) {
+        geo.attributes.position.needsUpdate = true
+        geo.attributes.color.needsUpdate = true
+      }
+      sparksLive = alive > 0
+    }
+
+    // ── Stones and clods ──────────────────────────────────────────────────
+    // What a tyre throws out of a gravel trap or off the grass: small dark
+    // pieces flung up and back, falling, bouncing once and lying still a moment
+    // before they go. Round points, lit by nothing, in the colour of the ground.
+    const DEBRIS_MAX = 700
+    const debris = {
+      pos: new Float32Array(DEBRIS_MAX * 3), vel: new Float32Array(DEBRIS_MAX * 3),
+      life: new Float32Array(DEBRIS_MAX).fill(1), max: new Float32Array(DEBRIS_MAX).fill(1),
+      floor: new Float32Array(DEBRIS_MAX), next: 0,
+    }
+    const debrisGeo = new THREE.BufferGeometry()
+    const debrisPos = new Float32Array(DEBRIS_MAX * 3).fill(-1e7), debrisCol = new Float32Array(DEBRIS_MAX * 3)
+    debrisGeo.setAttribute('position', new THREE.BufferAttribute(debrisPos, 3).setUsage(THREE.DynamicDrawUsage))
+    debrisGeo.setAttribute('color', new THREE.BufferAttribute(debrisCol, 3).setUsage(THREE.DynamicDrawUsage))
+    const pebbleTex = (() => {
+      const cv = document.createElement('canvas')
+      cv.width = cv.height = 32
+      const c2 = cv.getContext('2d')!
+      const g = c2.createRadialGradient(13, 12, 2, 16, 16, 15)
+      g.addColorStop(0, '#ffffff'); g.addColorStop(0.7, '#b8b8b8'); g.addColorStop(1, 'rgba(120,120,120,0)')
+      c2.fillStyle = g
+      c2.beginPath(); c2.arc(16, 16, 14, 0, Math.PI * 2); c2.fill()
+      return own(new THREE.CanvasTexture(cv))
+    })()
+    const debrisMesh = new THREE.Points(debrisGeo, new THREE.PointsMaterial({
+      size: 0.075 * M, sizeAttenuation: true, vertexColors: true, map: pebbleTex, alphaTest: 0.4,
+    }))
+    debrisMesh.frustumCulled = false
+    scene.add(debrisMesh)
+    let debrisLive = false
+    const debrisCarry = laps.map(() => 0)
+    const GRAVEL_COLS = [0x8d877d, 0x6f6a62, 0xa59f93, 0x5a5650].map(c => new THREE.Color(c))
+    const GRASS_COLS = [0x4c6a2a, 0x5e4a30, 0x3f5a22, 0x6b5a3a].map(c => new THREE.Color(c))
+    const emitDebris = (li: number, car: THREE.Object3D, speedMs: number, kind: 'dust' | 'grass', strength: number, dtS: number) => {
+      const fwdX = Math.sin(car.rotation.y), fwdZ = Math.cos(car.rotation.y)
+      debrisCarry[li] += (kind === 'dust' ? 90 + 300 * strength : 30 + 90 * strength) * dtS
+      const count = Math.floor(debrisCarry[li])
+      debrisCarry[li] -= count
+      const cols = kind === 'dust' ? GRAVEL_COLS : GRASS_COLS
+      for (let k = 0; k < count; k++) {
+        const i = debris.next
+        debris.next = (debris.next + 1) % DEBRIS_MAX
+        const o = i * 3
+        // Off the rear tyres, one side or the other
+        const side = (Math.random() < 0.5 ? -1 : 1) * (0.7 + Math.random() * 0.2) * M
+        const back = -(1.2 + Math.random() * 0.4) * M
+        debris.pos[o]     = car.position.x + fwdX * back + fwdZ * side
+        debris.pos[o + 1] = car.position.y + 0.08 * M
+        debris.pos[o + 2] = car.position.z + fwdZ * back - fwdX * side
+        debris.floor[i] = car.position.y + 0.02 * M
+        // Left behind by the car: a fraction of its speed, up and out to the side
+        const carry = speedMs * (0.15 + Math.random() * 0.4)
+        const spread = (Math.random() - 0.5) * 4 + Math.sign(side) * Math.random() * 1.5
+        debris.vel[o]     = (fwdX * carry + fwdZ * spread) * M
+        debris.vel[o + 1] = (1.2 + Math.random() * 4 * (0.4 + strength)) * M
+        debris.vel[o + 2] = (fwdZ * carry - fwdX * spread) * M
+        debris.life[i] = 0
+        debris.max[i] = 0.6 + Math.random() * 0.8
+        const col = cols[Math.floor(Math.random() * cols.length)]
+        debrisCol[o] = col.r; debrisCol[o + 1] = col.g; debrisCol[o + 2] = col.b
+      }
+      if (count) debrisLive = true
+    }
+    const stepDebris = (dtS: number) => {
+      if (!debrisLive || dtS === 0) return
+      let alive = 0
+      const g = 9.81 * M
+      for (let i = 0; i < DEBRIS_MAX; i++) {
+        const o = i * 3
+        if (debris.life[i] >= debris.max[i]) { debrisPos[o + 1] = -1e7; continue }
+        alive++
+        debris.life[i] += dtS
+        debris.vel[o + 1] -= g * dtS
+        debris.pos[o] += debris.vel[o] * dtS
+        debris.pos[o + 1] += debris.vel[o + 1] * dtS
+        debris.pos[o + 2] += debris.vel[o + 2] * dtS
+        if (debris.pos[o + 1] < debris.floor[i]) {
+          debris.pos[o + 1] = debris.floor[i]
+          // One small bounce, then it rolls to a stop
+          debris.vel[o + 1] = Math.abs(debris.vel[o + 1]) > 1 * M ? -debris.vel[o + 1] * 0.2 : 0
+          debris.vel[o] *= 0.4; debris.vel[o + 2] *= 0.4
+        }
+        debrisPos[o] = debris.pos[o]; debrisPos[o + 1] = debris.pos[o + 1]; debrisPos[o + 2] = debris.pos[o + 2]
+      }
+      debrisGeo.attributes.position.needsUpdate = true
+      debrisGeo.attributes.color.needsUpdate = true
+      debrisLive = alive > 0
+    }
+
+    // All the video walls show one picture, drawn once
+    // VIDEO_WALLS_LIVE off: the walls stand with their screens dark and nothing
+    // is drawn for them — to see whether the second view is what costs frames
+    const wallRT = VIDEO_WALLS_LIVE && videoScreens.length ? new THREE.WebGLRenderTarget(640, 360, { type: THREE.HalfFloatType }) : null
+    const wallCam = new THREE.PerspectiveCamera(30, 16 / 9, camera.near, camera.far)
+    const wallFrustum = new THREE.Frustum(), wallMat4 = new THREE.Matrix4(), wallPos = new THREE.Vector3()
+    const wallLook = new THREE.Vector3()
+    let wallTvIdx = -1, wallTvSwitch = 0, wallTvInterval = 6000, wallFov = 30
+    let boardPaintedAt = 0
+    if (wallRT) {
+      // Lit by nothing: it is a picture that gives off its own light
+      const wallMat = new THREE.MeshBasicMaterial({ map: wallRT.texture })
+      for (const screen of videoScreens) {
+        ;(screen.material as THREE.Material).dispose()
+        screen.material = wallMat
+      }
+    }
+
+    // From the track camera a car is a few pixels: a dot in its lap colour marks
+    // each one, drawn over everything and only in that view
+    const markerTex = (() => {
+      const cv = document.createElement('canvas')
+      cv.width = cv.height = 64
+      const c2 = cv.getContext('2d')!
+      c2.fillStyle = 'rgba(0,0,0,0.55)'; c2.beginPath(); c2.arc(32, 32, 30, 0, Math.PI * 2); c2.fill()
+      c2.fillStyle = '#ffffff'; c2.beginPath(); c2.arc(32, 32, 25, 0, Math.PI * 2); c2.fill()
+      return own(new THREE.CanvasTexture(cv))
+    })()
+    const carMarkers = laps.map(lap => {
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: markerTex, color: new THREE.Color(getLapColor(lap.colorIndex)), depthTest: false, depthWrite: false,
+        transparent: true, toneMapped: false,
+      }))
+      sprite.renderOrder = 20
+      sprite.visible = false
+      scene.add(sprite)
+      return sprite
+    })
+    // The fog and the far plane as the weather left them, while the track
+    // camera stretches both to see the whole circuit
+    let fogBeforeTrack: { near: number; far: number } | null = null
+    const FAR_PLANE = camera.far, NEAR_PLANE = camera.near
 
     // Computed lazily: Yaw arrives with the extras, after the scene is built.
     // undefined = not tried yet, null = no usable data.
     const yawOffsets: (number | null | undefined)[] = laps.map(() => undefined)
 
-    // Car placeholder groups (shown immediately while OBJ loads)
+    // Car placeholder groups. They carry the car's position until the model is
+    // in, but stay hidden: with the models cached that is a frame or two, and a
+    // grey box flashing up on every switch of session looked broken. Only a
+    // model that takes a long time — the first load, or a failed one — shows it.
     const carGroups: THREE.Group[] = laps.map(() => {
       const g = buildPlaceholderCar(CAR_WIDTH_M * M / 1.4)
+      g.visible = false
+      g.userData.placeholder = true
       scene.add(g)
       return g
     })
+    const placeholderTimer = window.setTimeout(() => {
+      for (const g of carGroups) if (g.userData.placeholder) g.visible = true
+    }, 1200)
     // A soft patch under each car. The scene has no shadow casting — it would
     // cost far more than it is worth here — but without anything beneath it a
     // car reads as hovering however carefully it is placed.
     const shadowGeo = new THREE.CircleGeometry(1, 20)
     shadowGeo.rotateX(-Math.PI / 2)
     shadowGeo.scale(CAR_WIDTH_M * 0.62 * M, 1, CAR_WIDTH_M * 1.35 * M)
-    const shadows: THREE.Mesh[] = laps.map(() => {
+    const shadows: THREE.Mesh[] = laps.map((_, li) => {
       const m = new THREE.Mesh(shadowGeo, new THREE.MeshBasicMaterial({
-        color: 0x000000, transparent: true, opacity: isDark ? 0.32 : 0.24, depthWrite: false,
+        // Lighter now the sun casts real shadows: this is only the contact
+        // darkening right under the floor, which a shadow map is too coarse for
+        color: 0x000000, transparent: true, opacity: isDark ? 0.22 : 0.16, depthWrite: false,
         // The patch lies all but flat on the tarmac, and a centimetre of
         // clearance is not enough to separate two coplanar surfaces — the same
         // reason the painted markings needed this
         polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -8,
       }))
       m.renderOrder = 1
+      // A formula car is longer and narrower than the GT car the patch is sized for
+      if (modelFor(laps[li].lapKey).openWheel) m.scale.set(0.8, 1, 1.3)
       scene.add(m)
       return m
     })
@@ -2766,12 +4227,52 @@ export default function Replay3DViewer() {
       else byModel.set(spec.url, { spec, lapIdx: [i] })
     })
 
+    // Headlight beams in the air, shared by every car: a flattened cone laid
+    // forwards from each lamp. Drawn so it has no edges — where the surface is
+    // seen side-on, at the cone's silhouette, it goes clear, and along its length
+    // it fades out — so it reads as light in the air rather than a white wedge.
+    // Kept above the road rather than dipped into it, where it cut a hard line.
+    // The light on the tarmac is the spotlight's, not this.
+    const BEAM_L = 13 * M
+    const beamGeo = new THREE.ConeGeometry(1.7 * M, BEAM_L, 32, 8, true)
+    beamGeo.rotateX(-Math.PI / 2)
+    beamGeo.translate(0, 0, BEAM_L / 2)
+    beamGeo.scale(1, 0.32, 1)
+    beamGeo.computeVertexNormals()
+    const beamMat = new THREE.ShaderMaterial({
+      uniforms: { uLen: { value: BEAM_L }, uColor: { value: new THREE.Color(0xfff0d8) }, uOpacity: { value: 0.16 } },
+      vertexShader: `
+        uniform float uLen;
+        varying vec3 vNormal; varying vec3 vView; varying float vAlong;
+        void main() {
+          vAlong = clamp(position.z / uLen, 0.0, 1.0);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vView = -mv.xyz;
+          vNormal = normalMatrix * normal;
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform vec3 uColor; uniform float uOpacity;
+        varying vec3 vNormal; varying vec3 vView; varying float vAlong;
+        void main() {
+          float facing = abs(dot(normalize(vNormal), normalize(vView)));
+          float edge = facing * facing;
+          float along = pow(1.0 - vAlong, 1.8) * smoothstep(0.0, 0.08, vAlong);
+          gl_FragColor = vec4(uColor, uOpacity * edge * along);
+        }`,
+      transparent: true, depthWrite: false, side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending, toneMapped: false,
+    })
+
+    const tyreShadowGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2)
+    const tyreShadowMat = new THREE.MeshBasicMaterial({
+      map: groundShadeTexture(), color: 0x000000, transparent: true, opacity: 0.95, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -10,
+    })
+
     for (const { spec, lapIdx } of byModel.values()) {
       const { url: modelUrl, parts: modelParts, openWheel } = spec
-      const loadModel = /\.gl(b|tf)$/i.test(modelUrl)
-        ? new GLTFLoader().loadAsync(modelUrl).then(g => g.scene as unknown as THREE.Group)
-        : new OBJLoader().loadAsync(modelUrl)
-      loadModel
+      loadCarModel(modelUrl)
         .then((baseModel: THREE.Group) => {
           if (loadCancelled) return
           // Parts that are never seen: motion-blur rim copies inside the real
@@ -2799,26 +4300,166 @@ export default function Replay3DViewer() {
             : buildTailLightBand(baseModel, carBox, darkParts)
           // Raycast the lamp seats once — same for every lap's copy of the car
           const lampSpots = modelParts ? [] : computeLampSpots(baseModel, carBox, openWheel)
+          // Where the lamps are, in the car's frame, for the blue hour's glows
+          // and headlight beams: the named lamp parts where the model has them,
+          // otherwise the seats found on the bodywork
+          // Averaged from the lamps' own vertices, not their boxes — one lens
+          // part often spans both sides of the car, and its box centre sits on
+          // the bonnet between them — in three groups: left, middle and right.
+          // A formula car's rain light is in the middle, with light strips out
+          // on the wing endplates; halved into two sides, each glow landed in
+          // the air between them.
+          const middle = carBox.getSize(new THREE.Vector3()).x * 0.12
+          const grouped = (visit: (take: (p: THREE.Vector3) => void) => void) => {
+            const sum = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], count = [0, 0, 0]
+            visit(p => {
+              const sd = p.x < -middle ? 0 : p.x > middle ? 2 : 1
+              sum[sd].add(p); count[sd]++
+            })
+            const most = Math.max(...count)
+            // A group with only a sliver of the lamp's vertices is the edge of a
+            // lens that belongs to its neighbour
+            return [0, 1, 2].filter(sd => most > 0 && count[sd] > most * 0.15).map(sd => sum[sd].multiplyScalar(1 / count[sd]))
+          }
+          baseModel.updateMatrixWorld(true)
+          // Every vertex of the meshes a pattern names — or, on a model that names
+          // nothing, of the lens vertices shadeDarkParts marked with HEAD_TINT
+          const vertices = (pick: (m: THREE.Mesh) => boolean, tinted = false) => (take: (p: THREE.Vector3) => void) => {
+            const v = new THREE.Vector3()
+            baseModel.traverse(c => {
+              const m = c as THREE.Mesh
+              if (!m.isMesh || m.userData.isWheel || !pick(m)) return
+              const pos = m.geometry.attributes.position as THREE.BufferAttribute
+              const col = m.geometry.attributes.color as THREE.BufferAttribute | undefined
+              if (tinted && !col) return
+              const step = tinted ? 1 : Math.max(1, Math.floor(pos.count / 400))
+              for (let k = 0; k < pos.count; k += step) {
+                if (tinted && col!.getX(k) < HEAD_TINT * 0.9) continue
+                take(v.fromBufferAttribute(pos, k).applyMatrix4(m.matrixWorld).clone())
+              }
+            })
+          }
+          let headAt = modelParts
+            ? grouped(vertices(m => modelParts.head.test(m.name)))
+            : grouped(vertices(() => true, true))
+          // A closed car whose lenses were not found still has headlights: at the
+          // front corners, where a GT car's sit, well back from the splitter
+          if (!openWheel && headAt.length < 2) {
+            const sz = carBox.getSize(new THREE.Vector3())
+            headAt = [-1, 1].map(sx => new THREE.Vector3(sx * sz.x * 0.34, carBox.min.y + sz.y * 0.5, carBox.max.z - sz.z * 0.1))
+          }
+          // Tail lamps: the named parts, the band carved into the bodywork, or
+          // the seats found on the panel — in that order
+          const tailAt = modelParts
+            ? grouped(vertices(m => modelParts.lamp.test(m.name)))
+            : tailGeo
+              ? grouped(take => {
+                  const p = tailGeo.attributes.position as THREE.BufferAttribute
+                  for (let k = 0; k < p.count; k++) take(new THREE.Vector3().fromBufferAttribute(p, k))
+                })
+              : lampSpots.filter(sp => !sp.front).map(sp => sp.pos.clone())
 
+          const built: { i: number; group: THREE.Group }[] = []
           for (const i of lapIdx) {
             const innerModel = baseModel.clone(true)
-            applyLapColor(innerModel, getLapColor(laps[i].colorIndex))
+            applyLapColor(innerModel, getLapColor(laps[i].colorIndex), modelParts)
             carWheelsRef.current[i] = collectWheels(innerModel)
             // Outer group receives yaw from animation loop; inner model keeps the 180° correction
             const outerGroup = new THREE.Group()
             outerGroup.rotation.order = 'YXZ'   // yaw, then pitch — see buildPlaceholderCar
             outerGroup.add(innerModel)
+            // Contact shadows under each tyre, dark and tight — the shade of the
+            // tyre's own footprint, which neither the sun's shadow (thrown off
+            // to one side) nor the soft patch under the body gives an open wheel
+            {
+              outerGroup.updateMatrixWorld(true)
+              const seen = new Set<Corner>()
+              for (const w of carWheelsRef.current[i]) {
+                if (!w.tyre || seen.has(w.corner)) continue
+                seen.add(w.corner)
+                const at = w.pivot.getWorldPosition(new THREE.Vector3())
+                const patch = new THREE.Mesh(tyreShadowGeo, tyreShadowMat)
+                // On the road, which is above the car's own ground: the car sits
+                // 12 mm into the tarmac (see its placement), and a patch 6 mm up
+                // from the car was under the surface, where nothing of it showed
+                patch.position.set(at.x, 0.018 * M, at.z)
+                patch.scale.set((openWheel ? 0.55 : 0.42) * M, 1, w.radius * 1.5)
+                patch.renderOrder = 1
+                outerGroup.add(patch)
+              }
+            }
             // A model with real tail lamps drives them directly — applyLapColor has
             // just overwritten their materials, so this has to come after it
             carLightsRef.current[i] = modelParts
               ? attachNamedBrakeLights(innerModel, modelParts.lamp)
               : addCarLights(outerGroup, lampSpots, carBox, openWheel, tailGeo)
-            outerGroup.position.copy(carGroups[i].position)
-            outerGroup.rotation.copy(carGroups[i].rotation)
-            scene.remove(carGroups[i])
-            scene.add(outerGroup)
-            carGroups[i] = outerGroup
+            if (blueHour) {
+              // Headlights on: the lenses lit, a glow on each, and a beam on
+              // the road ahead. Tail lamps glow too, brighter when braking.
+              if (modelParts) innerModel.traverse(c => {
+                const m = c as THREE.Mesh
+                if (m.isMesh && modelParts.head.test(m.name))
+                  m.material = new THREE.MeshBasicMaterial({ color: 0xfff2dc, toneMapped: false })
+              })
+              const glow = (at: THREE.Vector3, colour: number, size: number, opacity: number) => {
+                const sprite = new THREE.Sprite(new THREE.SpriteMaterial({
+                  map: glowTexture(), color: colour, transparent: true, opacity,
+                  depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+                }))
+                sprite.position.copy(at)
+                sprite.scale.setScalar(size)
+                outerGroup.add(sprite)
+                return sprite
+              }
+              for (const p of headAt) {
+                // Small, and just behind the lens: the body then hides the one
+                // on the far side, where a big glow floated out past the car
+                glow(p.clone().setZ(p.z - 0.04 * M), 0xfff0d8, 0.5 * M, 0.95)
+              }
+              for (const p of headAt) {
+                const cone = new THREE.Mesh(beamGeo, beamMat)
+                cone.position.copy(p)
+                cone.renderOrder = 1
+                outerGroup.add(cone)
+              }
+              const tails = tailAt.map(p => glow(p.clone().setZ(p.z - 0.05 * M), 0xff2a1a, 0.6 * M, 0.45))
+              if (carLightsRef.current[i]) carLightsRef.current[i].tailGlows = tails
+              if (headAt.length) {
+                // What lights the road: strong, wide, soft at its edge, aimed down
+                // the track so the pool of light lands ahead of the car
+                const beam = new THREE.SpotLight(0xfff0dc, 14, 55 * M, 0.48, 0.7, 0)
+                const mid = headAt.reduce((a, p) => a.add(p), new THREE.Vector3()).multiplyScalar(1 / headAt.length)
+                beam.position.copy(mid)
+                beam.target.position.set(0, carBox.min.y, carBox.max.z + 18 * M)
+                outerGroup.add(beam, beam.target)
+              }
+            }
+            built.push({ i, group: outerGroup })
           }
+          // In place once its shaders are built. Compiled on the first frame that
+          // drew it, the car's paint and glass held the replay up for a moment
+          // just as it appeared; compiled ahead, off the frame, it arrives whole.
+          const swap = () => {
+            if (loadCancelled) return
+            for (const { i, group } of built) {
+              group.position.copy(carGroups[i].position)
+              group.rotation.copy(carGroups[i].rotation)
+              scene.remove(carGroups[i])
+              scene.add(group)
+              carGroups[i] = group
+            }
+            // The cars can bring lights of their own — the headlight beams at
+            // the blue hour — and a change in the number of lights makes every
+            // shader in the scene out of date. Left alone, each was rebuilt the
+            // first time its object came into view: a stretch of wood, a stand,
+            // the pit building, one after another, each stopping the replay for
+            // a tenth of a second on the way round. Rebuilt now, in the
+            // background, for the whole scene at once.
+            renderer.compileAsync(scene, camera).catch(() => { /* compiled on first use instead */ })
+          }
+          const staging = new THREE.Group()
+          for (const { group } of built) staging.add(group)
+          renderer.compileAsync(staging, camera, scene).then(swap, swap)
         })
         .catch(() => { /* model failed to load — keep placeholder */ })
     }
@@ -2861,24 +4502,7 @@ export default function Replay3DViewer() {
 
     // Rolling telemetry buffers — one per lap, reset with each scene
 
-    // TV cam — 16 trackside positions, close to the action
-    const TV_CAM_COUNT = 16
-    const tvCamPositions: THREE.Vector3[] = []
-    for (let i = 0; i < TV_CAM_COUNT; i++) {
-      const ptIdx = Math.floor((i / TV_CAM_COUNT) * basePts.length)
-      const prevIdx = Math.max(0, ptIdx - 1)
-      const nextIdx = Math.min(basePts.length - 1, ptIdx + 1)
-      const tan   = new THREE.Vector3().subVectors(basePts[nextIdx], basePts[prevIdx]).normalize()
-      const right = new THREE.Vector3(-tan.z, 0, tan.x)
-      const side  = i % 2 === 0 ? 1 : -1
-      const dist  = (12 + (i % 3) * 4) * M   // 12–20 m — tight trackside
-      const height = (12 + (i % 4) * 3) * M  // 12–21 m — high enough to see cars on track
-      tvCamPositions.push(
-        basePts[ptIdx].clone()
-          .addScaledVector(right, side * dist)
-          .setY(basePts[ptIdx].y + height)
-      )
-    }
+    // TV cam positions are placed with the woodland — see TV cameras above
     let tvCamIndex = 0
     let tvCamLastSwitch = -Infinity  // trigger immediate pick on first frame
     let tvCamInterval = 7000         // ms; randomised on each switch
@@ -2895,14 +4519,130 @@ export default function Replay3DViewer() {
     // position smoothing used to hide that; taking it out to fix the distance
     // left the camera hopping vertically.
     let camY = 0, camYInit = false
+    // The camera's up: straight up, or the car's own up for the halo cam
+    const haloUp = new THREE.Vector3(0, 1, 0)
     // Where the car was last frame, so a jump can be told from driving
     let camLastX = 0, camLastZ = 0
     const tMin = pLap.timestamps[0]
     const tMax = pLap.timestamps[pLap.timestamps.length - 1]
 
+    // No resolution that follows the frame rate: judged on an average, a single
+    // long frame could pull it down, and every change of it reallocates the
+    // frame buffers — a hitch of its own, the very thing it was meant to prevent.
+    //
+    // Every material the scene can show, compiled before it is needed. Three
+    // compiles a shader the first time something using it is drawn, and on
+    // Windows that takes long enough to feel: the first puff of smoke, the first
+    // stones out of a gravel trap, the full trees of a stretch of wood coming
+    // into range each stopped the replay for a moment. The compile takes in
+    // hidden objects too, and finishes in the background.
+    renderer.compileAsync(scene, camera).catch(() => { /* compiled on first use instead */ })
+
+    // Every stretch of wood drawn once, both levels of detail and their shadows,
+    // into a picture nobody sees. The first time a stretch came into range its
+    // full trees went to the graphics card, and on Windows that held the frame
+    // for a tenth of a second — at racing speed one stretch after another, the
+    // replay hitching all the way down a wooded straight. Done here, it is part
+    // of loading instead.
+    {
+      const warm = new THREE.WebGLRenderTarget(64, 64)
+      const shown: THREE.Object3D[] = [], culled: THREE.Object3D[] = []
+      for (const b of treeLods) for (const o of [...b.near, ...b.far]) {
+        if (!o.visible) { o.visible = true; shown.push(o) }
+        if (o.frustumCulled) { o.frustumCulled = false; culled.push(o) }
+      }
+      sun.castShadow = true
+      renderer.setRenderTarget(warm)
+      renderer.render(scene, camera)
+      renderer.setRenderTarget(null)
+      for (const o of shown) o.visible = false
+      for (const o of culled) o.frustumCulled = true
+      warm.dispose()
+    }
+    // Paused with nothing moving, the picture only changes with the wind in the
+    // trees: drawn at a quarter of the rate then. Anything that moves the view or
+    // the replay brings it straight back to every frame.
+    let stillFrames = 0
+    const lastEye = new THREE.Vector3(), lastLook = new THREE.Vector3()
+    let lastT = NaN
+
+    // ── Frame diagnostics (P) ────────────────────────────────────────────
+    // The gap between frames over the last two seconds, and where the CPU's
+    // share of each frame went: moving the cars and the HUD, the camera and the
+    // effects, and handing the scene to the GPU. The GPU's own work shows only
+    // as the gap growing while the three stay small.
+    const stats = { gaps: new Float32Array(120), at: 0, cars: 0, rest: 0, draw: 0, frames: 0, calls: 0, tris: 0, shownAt: 0 }
+    let tFrameStart = 0
+    let lastRenders = renderCountRef.current
+    // The worst frame of the last two seconds, taken apart: its gap, the CPU
+    // parts of the frame that followed it, the time before that frame began
+    // that was not ours (browser, driver, garbage collection), what happened in
+    // it, and whether memory was freed on the way
+    const EV_TREES = 1, EV_WALL = 2, EV_BOARD = 4
+    let frameEvents = 0
+    let prevCpuEnd = 0, prevHeap = 0
+    const blankFrame = { gap: 0, cars: 0, rest: 0, draw: 0, outside: 0, events: 0, gc: 0, at: 0, late: 0, betweenGc: 0, glName: '', glMs: 0, taskMs: 0, taskName: '', renders: 0, extras: 0 }
+    let worstFrame = { ...blankFrame }, prevFrame = { ...blankFrame }
+    // The slowest single call to the graphics card in each frame, by name: a
+    // texture upload, a shader link, a buffer upload or a draw. Installed the
+    // first time the diagnostics are shown, since timing every call costs a
+    // little; after that it only measures while they are on.
+    let slowGl = { name: '', ms: 0 }
+    let glWrapped = false
+    const wrapGl = () => {
+      glWrapped = true
+      const gl = renderer.getContext() as unknown as Record<string, unknown>
+      const proto = Object.getPrototypeOf(gl)
+      for (const name of Object.getOwnPropertyNames(proto)) {
+        let fn: unknown
+        try { fn = gl[name] } catch { continue }
+        if (typeof fn !== 'function' || name === 'constructor') continue
+        const orig = fn as (...a: unknown[]) => unknown
+        gl[name] = function (...args: unknown[]) {
+          if (!statsOnRef.current) return orig.apply(gl, args)
+          const t0 = performance.now()
+          const r = orig.apply(gl, args)
+          const d = performance.now() - t0
+          if (d > slowGl.ms) slowGl = { name, ms: d }
+          return r
+        }
+      }
+    }
+    const heapMb = () => ((performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize ?? 0) / 1e6
+    const paintStats = (now: number) => {
+      const el = statsRef.current
+      stats.shownAt = now
+      if (!el) return
+      const g = Array.from(stats.gaps).filter(v => v > 0)
+      const avg = g.length ? g.reduce((a, b) => a + b, 0) / g.length : 0
+      const worst = g.length ? Math.max(...g) : 0
+      const hitches = g.filter(v => v > 33).length
+      const per = (v: number) => (stats.frames ? v / stats.frames : 0).toFixed(1)
+      const order = Array.from({ length: stats.gaps.length }, (_, k) => stats.gaps[(stats.at + k) % stats.gaps.length])
+      const path = order.map((v, k) => `${k === 0 ? 'M' : 'L'}${k},${(40 - Math.min(40, v * 0.8)).toFixed(1)}`).join('')
+      el.innerHTML =
+        `<div><b>${avg ? (1000 / avg).toFixed(0) : '–'} fps</b> · Ø ${avg.toFixed(1)} ms · max ${worst.toFixed(0)} ms · Hänger ${hitches}</div>` +
+        `<div>React-Renders ${renderCountRef.current - lastRenders} pro 0,5 s${loadingExtrasRef.current ? ' · lädt noch Kanäle' : ''}</div>` +
+        `<div>CPU Autos/HUD ${per(stats.cars)} · Kamera/Effekte ${per(stats.rest)} · Zeichnen ${per(stats.draw)} ms</div>` +
+        `<div>${stats.calls} Draw Calls · ${(stats.tris / 1000).toFixed(0)}k Dreiecke · Auflösung ${renderer.getPixelRatio().toFixed(2)}× · Schatten ${sun.shadow.mapSize.x}</div>` +
+        `<div style="color:#fbbf24">Hänger ${worstFrame.gap.toFixed(0)} ms — Wartezeit zwischen den Frames ${worstFrame.outside.toFixed(0)} (verspätet ${worstFrame.late.toFixed(0)})${worstFrame.taskMs ? ` · lange Aufgabe ${worstFrame.taskMs.toFixed(0)} ms (${worstFrame.taskName})` : ''}${worstFrame.extras ? ' · lädt Kanäle' : ''} · Frame davor: Autos ${worstFrame.cars.toFixed(1)} · Effekte ${worstFrame.rest.toFixed(1)} · Zeichnen ${worstFrame.draw.toFixed(1)} ms` +
+        `${worstFrame.events & EV_TREES ? ' · Bäume umgeschaltet' : ''}${worstFrame.events & EV_WALL ? ' · Videowand' : ''}${worstFrame.events & EV_BOARD ? ' · Turm' : ''}` +
+        `${worstFrame.glMs > 2 ? ` · langsamster GPU-Befehl: ${worstFrame.glName} ${worstFrame.glMs.toFixed(0)} ms` : ''}${worstFrame.gc + worstFrame.betweenGc ? ` · GC −${(worstFrame.gc + worstFrame.betweenGc).toFixed(0)} MB` : ''}</div>` +
+        `<svg width="120" height="40" style="display:block;margin-top:3px;background:rgba(0,0,0,0.35)">` +
+        `<line x1="0" x2="120" y1="${40 - 16.7 * 0.8}" y2="${40 - 16.7 * 0.8}" stroke="#3fd0c9" stroke-opacity="0.5"/>` +
+        `<line x1="0" x2="120" y1="${40 - 33 * 0.8}" y2="${40 - 33 * 0.8}" stroke="#f43f5e" stroke-opacity="0.5"/>` +
+        `<path d="${path}" fill="none" stroke="#fff" stroke-width="1"/></svg>`
+      lastRenders = renderCountRef.current
+      stats.cars = stats.rest = stats.draw = 0
+      stats.frames = 0
+    }
+
     const animate = (now: number) => {
       frameNow = now      // puffSmoke() runs outside this closure and needs the clock
       rafRef.current = requestAnimationFrame(animate)
+      const frameMs = lastMs != null ? now - lastMs : 16
+      tFrameStart = performance.now()
+      if (statsOnRef.current && !glWrapped) wrapGl()
       const dt = lastMs != null ? Math.min((now - lastMs) / 1000, 0.05) : 0
       lastMs = now
       frame++
@@ -2952,7 +4692,10 @@ export default function Replay3DViewer() {
         // wheel's diameter and the car visibly hovers. The road takes its height
         // from the reference lap, so the two only agree where the car happens to
         // be on that line — everywhere else it floated or sank.
-        group.position.y = roadYAt(pos) + 0.02 * M
+        // A touch into the road rather than above it: a real tyre is squashed flat
+        // where it meets the tarmac, and a perfect circle resting on one line of
+        // it reads as hovering
+        group.position.y = roadYAt(pos) - 0.012 * M
         // Attitude: measured Yaw/Pitch/Roll where the session logged them, so the
         // car shows what it actually did — oversteer, kerb strikes, dive under
         // braking. Falls back to deriving heading and gradient from the path.
@@ -3030,7 +4773,8 @@ export default function Replay3DViewer() {
         // attitude lays the patch parallel to the road instead.
         const shadow = shadows[li]
         if (shadow) {
-          shadow.position.set(group.position.x, group.position.y - 0.01 * M, group.position.z)
+          // 6 mm above the road — the car itself sits 12 mm into it
+          shadow.position.set(group.position.x, group.position.y + 0.018 * M, group.position.z)
           shadow.rotation.copy(group.rotation)
         }
 
@@ -3061,8 +4805,48 @@ export default function Replay3DViewer() {
             // Below walking pace the ratio is meaningless, so it's skipped.
             if (ws.length > idx && carV > 6) {
               const slip = (Math.abs(ws[idx]) - carV) / carV
-              if (Math.abs(slip) > 0.15) puffSmoke(li, w, Math.min(1, (Math.abs(slip) - 0.15) / 0.5))
+              if (Math.abs(slip) > 0.15 && playingRef.current)
+                puffSmoke(li, w, Math.min(1, (Math.abs(slip) - 0.15) / 0.5))
+              // Spray: a wet track and some speed, thickest behind the rear wheels
+              else if (wetRef.current > 0.2 && carV > 18 && playingRef.current)
+                puffSmoke(li, w, Math.min(1, wetRef.current * (carV - 18) / 40) * (w.front ? 0.5 : 1), 'spray')
             }
+          }
+        }
+
+        // Sparks where the floor meets the road. A ride height of zero or below is
+        // the plank on the tarmac — open-wheel cars log it there. (Taking 4 mm as
+        // contact had a Super Formula Lights sparking for a tenth of every lap.) A GT car's splitter is not where its ride height is measured, so
+        // for it the tell is the jolt of a compression: 1.7 g upward at speed,
+        // which a lap only reaches at an Eau Rouge.
+        if (playingRef.current) {
+          const v = Math.abs(lap.speed[idx] ?? 0)
+          if (v > 25) {
+            const rh = lap.rideHeight
+            const at = (arr: number[]) => arr.length > idx ? arr[idx] : Infinity
+            const front = Math.min(at(rh.LF), at(rh.RF)), rear = Math.min(at(rh.LR), at(rh.RR))
+            const scrape = (hgt: number) => hgt > 0 ? 0 : Math.min(1, 0.25 + -hgt / 0.012)
+            const jolt = v > 36 && lap.vertAccel.length > idx
+              ? Math.min(1, Math.max(0, (lap.vertAccel[idx] - 16.5) / 8)) : 0
+            const dtReplay = dt * speedRef.current
+            if (scrape(front) > 0) emitSparks(li, group, v, 1, scrape(front), dtReplay)
+            if (scrape(rear) > 0) emitSparks(li, group, v, -1, scrape(rear), dtReplay)
+            else if (jolt > 0) emitSparks(li, group, v, 0.2, jolt, dtReplay)
+          }
+        }
+
+        // Off the road: dust and stones out of gravel, sand and dirt, a browner
+        // haze and clods of turf off the grass — thrown up behind the wheels
+        if (playingRef.current && lap.surface.length > idx) {
+          const surf = lap.surface[idx]
+          const kind = surf >= 19 && surf <= 25 ? 'dust' as const : surf >= 15 && surf <= 18 ? 'grass' as const : null
+          const v = Math.abs(lap.speed[idx] ?? 0)
+          if (kind && v > 4) {
+            const strength = Math.min(1, v / 35)
+            for (const w of carWheelsRef.current[li] ?? []) {
+              if (w.tyre) puffSmoke(li, w, strength * (w.front ? 0.55 : 1), kind)
+            }
+            emitDebris(li, group, v, kind, strength, dt * speedRef.current)
           }
         }
 
@@ -3073,6 +4857,10 @@ export default function Replay3DViewer() {
           if (braking !== lights.braking) {
             lights.mat.color.setHex(braking ? BRAKE_ON : BRAKE_OFF)
             lights.braking = braking
+            for (const g of lights.tailGlows ?? []) {
+              g.material.opacity = braking ? 1 : 0.45
+              g.scale.setScalar((braking ? 1.0 : 0.6) * M)
+            }
           }
         }
 
@@ -3155,7 +4943,7 @@ export default function Replay3DViewer() {
           const absOn = (lap.absActive[idx] ?? 0) > 0.5
           const absEl = absLampRef.current
           if (absEl) {
-            absEl.style.color = absOn ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.30)' : 'rgba(15,23,42,0.30)')
+            absEl.style.color = absOn ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
             absEl.style.background = absOn ? '#e0a020' : 'transparent'
           }
           const rearSlip = (['LR', 'RR'] as Corner[]).some(c => {
@@ -3165,7 +4953,7 @@ export default function Replay3DViewer() {
           })
           const spinEl = spinLampRef.current
           if (spinEl) {
-            spinEl.style.color = rearSlip ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.30)' : 'rgba(15,23,42,0.30)')
+            spinEl.style.color = rearSlip ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
             spinEl.style.background = rearSlip ? '#d8402c' : 'transparent'
           }
         }
@@ -3183,7 +4971,9 @@ export default function Replay3DViewer() {
         // while playing, so scrubbing left the trace frozen even though the car
         // moved. Reading the samples means scrubbing (and going backwards) shows
         // the trace up to wherever you are.
-        const canvas = hudTraceRefs.current[li]
+        // Every other frame while playing: at 30 a second the trace still runs
+        // smoothly, and drawing it is a few hundred canvas calls per car
+        const canvas = frame % 2 === 0 || !playingRef.current ? hudTraceRefs.current[li] : null
         if (canvas) {
           const ctx = canvas.getContext('2d')
           if (ctx) {
@@ -3239,8 +5029,19 @@ export default function Replay3DViewer() {
         }
       })
 
-      // Slider update at low frequency only
-      if (frame % 9 === 0) setCurrentT(t)
+      const tCars = performance.now()
+      // Slider and clock, a few times a second, straight into the DOM
+      if (frame % 6 === 0) {
+        const pct = Math.max(0, Math.min(100, (t - tMin) / Math.max(1e-6, tMax - tMin) * 100))
+        if (sliderFillRef.current) sliderFillRef.current.style.width = `${pct}%`
+        if (sliderKnobRef.current) sliderKnobRef.current.style.left = `${pct}%`
+        if (sliderInputRef.current && document.activeElement !== sliderInputRef.current)
+          sliderInputRef.current.value = String(Math.round(pct * 10))
+        if (clockRef.current) {
+          const s = Math.max(0, t - tMin)
+          clockRef.current.textContent = `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`
+        }
+      }
 
       // Camera — three modes, all frame-rate-independent
       // Camera follows whichever lap is selected in the HUD strip, first by default
@@ -3281,11 +5082,14 @@ export default function Replay3DViewer() {
         // zoom > 1 means "further out", so FOV widens with it
         const wantFov = cameraModeRef.current === 'cockpit'
           ? Math.max(30, Math.min(100, 65 * zoom))
-          : 65
+          : cameraModeRef.current === 'track' ? 45 : 65
         if (cameraModeRef.current !== 'tv' && camera.fov !== wantFov) {
           camera.fov = wantFov
           camera.updateProjectionMatrix()
         }
+        // Upright, except where the halo cam rolls with the car
+        const followOpenWheel = modelFor((laps[followIdxRef.current] ?? laps[0]).lapKey).openWheel
+        haloUp.set(0, 1, 0)
         if (cameraModeRef.current === 'chase') {
           camY = camYInit ? camY + (carY - camY) * (1 - Math.pow(0.86, dt * 60)) : carY
           camYInit = true
@@ -3316,6 +5120,22 @@ export default function Replay3DViewer() {
           // built from the damped heading and height already, so it is steady
           // without needing any easing of its own.
           cameraTargetRef.current.copy(ahead)
+        } else if (cameraModeRef.current === 'cockpit' && followOpenWheel) {
+          // Halo cam: a formula car has no bonnet to sit on, so the camera rides
+          // above the air box behind the driver, looking down over the halo, the
+          // cockpit and the mirrors to the front wheels and the road ahead —
+          // fixed to the car, pitching under braking and rolling over the kerbs
+          // with it. Placed off the formula model, a car 2 m wide: the air box
+          // tops out at 1.06 m, the halo's hoop at 0.95 m around z = 0.
+          const s = (stored ? CAR_WIDTH_M : CAR_WIDTH_WIDE_M) * M / 2.0
+          car0.updateMatrixWorld()
+          // Just behind the halo's hoop and above the intake: the whole hoop in
+          // frame, the cockpit under it, mirrors and front wheels either side.
+          // Tipped some 19° down, which puts the horizon a quarter of the way
+          // down the frame and the halo in the lower half.
+          cameraPosRef.current.set(0, 1.36 * s, -0.68 * s).applyMatrix4(car0.matrixWorld)
+          cameraTargetRef.current.set(0, (1.36 - 3.4) * s, (-0.68 + 10) * s).applyMatrix4(car0.matrixWorld)
+          haloUp.set(0, 1, 0).applyQuaternion(car0.quaternion)
         } else if (cameraModeRef.current === 'cockpit') {
           // Bonnet cam — sits just over the nose, snappier follow than the chase
           // cam so the car's rotation reads as the world turning around you
@@ -3330,6 +5150,33 @@ export default function Replay3DViewer() {
           cameraPosRef.current.copy(front)
           const carCenter = new THREE.Vector3(car0.position.x, carY + 1.4 * M, car0.position.z)
           cameraTargetRef.current.lerp(carCenter, lookAlpha)
+        } else if (cameraModeRef.current === 'track') {
+          // The whole circuit from above, standing still whatever the cars do;
+          // the middle mouse turns it about the point it looks at, the right
+          // mouse slides that point across the circuit, the wheel brings it
+          // closer or takes it further out
+          // Its own zoom, which reaches from the whole circuit down to a few
+          // metres off the tarmac — see the wheel handler
+          const o = trackOrbitRef.current
+          const dist = trackRadius * 2.2 * o.zoom
+          o.dist = dist
+          o.radius = trackRadius
+          o.metre = M
+          const cp = Math.cos(o.pitch)
+          const lookX = trackCentre.x + o.panX, lookZ = trackCentre.z + o.panZ
+          // Close in, the view looks at the ground there rather than at the
+          // circuit's average height, which on a hilly track is metres away
+          const look = new THREE.Vector3(lookX, trackCentre.y, lookZ)
+          const close = Math.min(1, Math.max(0, (dist / M - 60) / 400))
+          look.y = roadYAt(look) * (1 - close) + trackCentre.y * close
+          const eye = new THREE.Vector3(
+            lookX + Math.sin(o.yaw) * cp * dist,
+            look.y + Math.sin(o.pitch) * dist,
+            lookZ + Math.cos(o.yaw) * cp * dist)
+          // Never under the road, however low it is tipped
+          eye.y = Math.max(eye.y, roadYAt(eye) + 1.5 * M)
+          cameraPosRef.current.copy(eye)
+          cameraTargetRef.current.copy(look)
         } else if (cameraModeRef.current === 'free') {
           // Orbits the car at whatever angle the mouse has been dragged to. The
           // wheel still works: it scales the radius the same way it scales the
@@ -3360,24 +5207,27 @@ export default function Replay3DViewer() {
           const n = tvCamPositions.length
           if (n > 0) {
             const distToCamera = tvCamPositions[tvCamIndex].distanceTo(car0.position)
-            // Distance-based target FOV: keeps car at a consistent apparent size.
-            // 250/D gives ~45° at D=5.5 (close), ~25° at D=10, ~15° at D=16.
-            const targetFov = Math.max(10, Math.min(75, 250 / distToCamera * zoom))
+            // Field of view by distance, in metres: the car stays about the same
+            // size in the frame — some 56° at 15 m, 23° at 40 m, 9° at 100 m
+            const distM = distToCamera / M
+            const targetFov = Math.max(6, Math.min(70, 2 * Math.atan(8 / Math.max(1, distM)) * 180 / Math.PI * zoom))
 
-            // Switch: pick the camera nearest to the car's current position
-            if (now - tvCamLastSwitch >= tvCamInterval) {
-              let bestIdx = 0, bestDist = Infinity
+            // Cut to the nearest camera once the car has run out of this one's
+            // cleared view, or after a while on the same shot if another is closer
+            const outOfView = distM > 140
+            if (outOfView || now - tvCamLastSwitch >= tvCamInterval) {
+              let bestIdx = tvCamIndex, bestDist = Infinity
               for (let ci = 0; ci < n; ci++) {
-                if (ci === tvCamIndex) continue
                 const d = tvCamPositions[ci].distanceTo(car0.position)
                 if (d < bestDist) { bestDist = d; bestIdx = ci }
               }
+              const cut = bestIdx !== tvCamIndex
               tvCamIndex = bestIdx
               tvCamLastSwitch = now
               tvCamInterval = 5000 + Math.random() * 4000
               cameraPosRef.current.copy(tvCamPositions[tvCamIndex])
-              // Burst: start 8° narrower than target for dramatic punch-in on cut
-              tvFovCurrent = Math.max(12, targetFov - 8)
+              // Burst: start narrower than target for a punch-in, only on a real cut
+              if (cut) tvFovCurrent = Math.max(6, targetFov * 0.75)
             }
             // Fixed vantage point — pan look-at to car
             cameraPosRef.current.copy(tvCamPositions[tvCamIndex])
@@ -3393,20 +5243,28 @@ export default function Replay3DViewer() {
         }
 
         camera.position.copy(cameraPosRef.current)
+        camera.up.copy(haloUp)
         camera.lookAt(cameraTargetRef.current)
       }
 
-      // Tyre smoke: rise, swell, fade, then go back in the pool
+      // Tyre smoke and sparks run on replay time, so a pause freezes them
+      const dtReplay = playingRef.current ? dt * speedRef.current : 0
       for (const p of puffs) {
-        if (!p.mesh.visible) continue
-        p.life += dt
+        if (!p.sprite.visible || dtReplay === 0) continue
+        p.life += dtReplay
         const k = p.life / p.max
-        if (k >= 1) { p.mesh.visible = false; continue }
-        p.mesh.position.y += p.vy * dt
-        p.mesh.scale.setScalar(p.size * (1 + k * 1.8))
-        p.mat.opacity = (1 - k) * (1 - k) * 0.55
-        p.mesh.quaternion.copy(camera.quaternion)        // billboard
+        if (k >= 1) { p.sprite.visible = false; continue }
+        // Rises and spreads quickly at first, then hangs and thins out
+        const ease = 1 - k * 0.8
+        p.sprite.position.x += p.vx * dtReplay
+        p.sprite.position.y += p.vy * ease * dtReplay
+        p.sprite.position.z += p.vz * dtReplay
+        p.sprite.scale.setScalar(p.size * (1 + Math.sqrt(k) * 2.6))
+        p.mat.rotation += p.spin * dtReplay
+        p.mat.opacity = p.alpha * Math.min(1, k * 8) * Math.pow(1 - k, 1.4)
       }
+      stepSparks(dtReplay)
+      stepDebris(dtReplay)
 
       // Drift clouds slowly in wind direction; wrap at terrain boundary
       for (const cd of cloudGroupsRef.current) {
@@ -3418,35 +5276,246 @@ export default function Replay3DViewer() {
         if (cd.group.position.z < -1050) cd.group.position.z += 2100
       }
 
-      // Rain — drops live in a box that follows the camera, so a handful of
-      // thousand streaks are enough to fill the view at any speed
-      const rn = rainRef.current
-      if (rn) {
-        const cx = camera.position.x, cy = camera.position.y, cz = camera.position.z
-        const { local: L, world: W, box: B, height: H } = rn
-        const halfB = B / 2, halfH = H / 2
-        const fall = rn.fall * dt, wx = rn.dx * dt, wz = rn.dz * dt
-        for (let i = 0; i < rn.count; i++) {
-          const li = i * 3
-          L[li]     += wx
-          L[li + 1] -= fall
-          L[li + 2] += wz
-          if (L[li + 1] < -halfH) {
-            L[li]     = (Math.random() - 0.5) * B
-            L[li + 1] = halfH
-            L[li + 2] = (Math.random() - 0.5) * B
-          }
-          if (L[li]     >  halfB) L[li]     -= B; else if (L[li]     < -halfB) L[li]     += B
-          if (L[li + 2] >  halfB) L[li + 2] -= B; else if (L[li + 2] < -halfB) L[li + 2] += B
-          const x = cx + L[li], y = cy + L[li + 1], z = cz + L[li + 2]
-          const wi = i * 6
-          W[wi]     = x;                     W[wi + 1] = y;              W[wi + 2] = z
-          W[wi + 3] = x + rn.dx * 0.10;      W[wi + 4] = y - rn.streak;  W[wi + 5] = z + rn.dz * 0.10
+      // Rain: the shader places every drop; it only needs the time
+      if (rainRef.current) rainRef.current.uniforms.uTime.value = now / 1000
+
+      windUniforms.uWindTime.value = now / 1000
+
+      // Near trees in full, far ones simplified. Checked a few times a second:
+      // the switch happens a couple of hundred metres off, where a frame's delay
+      // cannot be seen.
+      // One stretch per check, every fourth frame, rather than every stretch
+      // that crossed the line at once: switching several in the same frame piled
+      // their cost into one long one. A little slack either side of the line
+      // keeps a stretch right on it from flicking back and forth.
+      if (frame % 4 === 0) {
+        const NEAR = 385 * M, SLACK = 12 * M
+        for (const b of treeLods) {
+          const d = Math.hypot(b.x - camera.position.x, b.z - camera.position.z)
+          const isClose = b.near.length ? b.near[0].visible : d < NEAR
+          const close = isClose ? d < NEAR + SLACK : d < NEAR - SLACK
+          if (close === isClose) continue
+          frameEvents |= EV_TREES
+          for (const o of b.near) o.visible = close
+          for (const o of b.far) o.visible = !close
+          break
         }
-        rn.mesh.geometry.attributes.position.needsUpdate = true
       }
 
+      // The sky stays centred on the viewer, and the sun's shadow box on the
+      // ground the camera sees — its light is parallel, so only the direction
+      // matters where the light itself stands
+      sky.mesh.position.copy(camera.position)
+      {
+        const R = SHADOW_HALF_M * M
+        // Most of the box ahead of the camera, where the view opens out, with a
+        // little behind it for what stands beside the lens
+        camera.getWorldDirection(shadowFwd).setY(0)
+        if (shadowFwd.lengthSq() < 1e-6) shadowFwd.set(0, 0, 1)
+        shadowFwd.normalize()
+        shadowCentre.copy(camera.position).addScaledVector(shadowFwd, R * 0.62)
+        // The followed car always inside it, well clear of the edge: a TV
+        // camera can stand far off
+        const focus = carGroups[followIdxRef.current] ?? carGroups[0]
+        if (focus) {
+          shadowCentre.y = focus.position.y
+          const dx = focus.position.x - shadowCentre.x, dz = focus.position.z - shadowCentre.z
+          const d = Math.hypot(dx, dz), keep = R * 0.7
+          if (d > keep) { shadowCentre.x += dx * (1 - keep / d); shadowCentre.z += dz * (1 - keep / d) }
+        }
+        // Snapped to the shadow map's texels, seen from the sun. Sliding by less
+        // than a texel moves every shadow edge from one row of texels to the
+        // next and back, and they crawl as the camera moves.
+        const texel = (2 * R) / sun.shadow.mapSize.x
+        shadowLightX.crossVectors(sunDirRef.current, WORLD_UP)
+        if (shadowLightX.lengthSq() < 1e-6) shadowLightX.set(1, 0, 0)
+        shadowLightX.normalize()
+        shadowLightY.crossVectors(shadowLightX, sunDirRef.current).normalize()
+        const u = Math.round(shadowCentre.dot(shadowLightX) / texel) * texel - shadowCentre.dot(shadowLightX)
+        const v = Math.round(shadowCentre.dot(shadowLightY) / texel) * texel - shadowCentre.dot(shadowLightY)
+        shadowCentre.addScaledVector(shadowLightX, u).addScaledVector(shadowLightY, v)
+        sun.target.position.copy(shadowCentre)
+        sun.position.copy(shadowCentre).addScaledVector(sunDirRef.current, SUN_DIST_M * M)
+      }
+
+      // Nothing has moved since the last frame drawn: paused, the camera where it
+      // was, the replay at the same moment. Then only every fourth frame is
+      // drawn; the first frame after anything changes is drawn at once.
+      {
+        const still = !playingRef.current
+          && cameraPosRef.current.distanceToSquared(lastEye) < 1e-10
+          && cameraTargetRef.current.distanceToSquared(lastLook) < 1e-10
+          && t === lastT
+        lastEye.copy(cameraPosRef.current); lastLook.copy(cameraTargetRef.current); lastT = t
+        stillFrames = still ? stillFrames + 1 : 0
+        if (stillFrames > 20 && frame % 4 !== 0) return
+      }
+
+
+      // Track camera: a haze rather than a wall of fog over a circuit seen from
+      // a kilometre up, a far plane beyond all of it, and the cars marked
+      {
+        const overview = cameraModeRef.current === 'track'
+        const fog = scene.fog as THREE.Fog | null
+        // How far the camera is from what it looks at: zoomed right in, the
+        // planes and the fog go back to what the close cameras use
+        const d = camera.position.distanceTo(cameraTargetRef.current)
+        if (fog) {
+          if (overview) {
+            if (!fogBeforeTrack) fogBeforeTrack = { near: fog.near, far: fog.far }
+            fog.near = fogBeforeTrack.near + d * 0.9
+            fog.far = fogBeforeTrack.far + d * 2.2
+          } else if (fogBeforeTrack) {
+            fog.near = fogBeforeTrack.near; fog.far = fogBeforeTrack.far
+            fogBeforeTrack = null
+          }
+        }
+        // The near plane moves out with the far one: stretched to kilometres with
+        // the near plane left at 10 cm, the depth buffer could no longer tell the
+        // gravel from the grass beneath it, and the traps flickered in stripes
+        const far = overview ? Math.max(FAR_PLANE, d * 4) : FAR_PLANE
+        const near = overview ? Math.max(NEAR_PLANE, d * 0.02) : NEAR_PLANE
+        if (camera.far !== far || camera.near !== near) {
+          camera.far = far; camera.near = near
+          camera.updateProjectionMatrix()
+        }
+        carMarkers.forEach((m, li) => {
+          const car = carGroups[li]
+          // Only while a car is too small to find; zoomed in, it is plain to see
+          m.visible = overview && !!car && d > 150 * M
+          if (!m.visible) return
+          m.position.set(car.position.x, car.position.y + 2 * M, car.position.z)
+          m.scale.setScalar(camera.position.distanceTo(m.position) * 0.016)
+        })
+      }
+
+      // The video walls show the race as television does: the followed car from
+      // the nearest trackside camera, cutting to the next as it passes, zoomed
+      // to keep it a steady size. The scene is drawn a second time, small, into
+      // the screens' picture — every other frame, and only while a wall is in
+      // view. The shadow map is the one the main view just drew; the screens are
+      // hidden so they do not film themselves.
+      if (wallRT && frame % 3 === 0) {
+        camera.updateMatrixWorld()
+        wallFrustum.setFromProjectionMatrix(wallMat4.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse))
+        const focus = carGroups[followIdxRef.current] ?? carGroups[0]
+        // Only for a wall in view and near enough to be more than a few pixels:
+        // beyond some 200 m its picture could not be made out anyway
+        const nearEnough = 7.9 * M / (0.03 * 2 * Math.tan(camera.fov * Math.PI / 360))
+        if (focus && videoScreens.some(sc => wallFrustum.intersectsObject(sc)
+          && sc.getWorldPosition(wallPos).distanceTo(camera.position) < nearEnough)) {
+          const aim = new THREE.Vector3(focus.position.x, focus.position.y + 1.0 * M, focus.position.z)
+          const cams = tvCamPositions.length
+          let cut = false
+          if (cams) {
+            const far = wallTvIdx < 0 || tvCamPositions[wallTvIdx].distanceTo(aim) / M > 140
+            if (far || now - wallTvSwitch > wallTvInterval) {
+              let best = wallTvIdx, bestD = Infinity
+              for (let ci = 0; ci < cams; ci++) {
+                const d = tvCamPositions[ci].distanceTo(aim)
+                if (d < bestD) { bestD = d; best = ci }
+              }
+              cut = best !== wallTvIdx
+              wallTvIdx = best
+              wallTvSwitch = now
+              wallTvInterval = 5000 + Math.random() * 4000
+            }
+            wallCam.position.copy(tvCamPositions[wallTvIdx])
+          } else {
+            // No camera towers on this track: a view from above and behind
+            const fx = Math.sin(focus.rotation.y), fz = Math.cos(focus.rotation.y)
+            wallCam.position.set(aim.x - fx * 24 * M, aim.y + 12 * M, aim.z - fz * 24 * M)
+          }
+          const distM = wallCam.position.distanceTo(aim) / M
+          const wantFov = Math.max(6, Math.min(70, 2 * Math.atan(8 / Math.max(1, distM)) * 180 / Math.PI))
+          if (cut || wallLook.lengthSq() === 0) { wallLook.copy(aim); wallFov = wantFov }
+          else {
+            // Three times the frame time: the picture is drawn every third frame
+            wallLook.lerp(aim, 1 - Math.pow(0.9, dt * 180))
+            wallFov += (wantFov - wallFov) * (1 - Math.pow(0.992, dt * 180))
+          }
+          wallCam.fov = wallFov
+          wallCam.updateProjectionMatrix()
+          wallCam.lookAt(wallLook)
+          for (const sc of videoScreens) sc.visible = false
+          const markersShown = carMarkers.map(m => m.visible)
+          for (const m of carMarkers) m.visible = false
+          const autoShadow = renderer.shadowMap.autoUpdate
+          renderer.shadowMap.autoUpdate = false
+          sky.mesh.position.copy(wallCam.position)
+          frameEvents |= EV_WALL
+          renderer.setRenderTarget(wallRT)
+          renderer.render(scene, wallCam)
+          renderer.setRenderTarget(null)
+          sky.mesh.position.copy(camera.position)
+          renderer.shadowMap.autoUpdate = autoShadow
+          for (const sc of videoScreens) sc.visible = true
+          carMarkers.forEach((m, k) => { m.visible = markersShown[k] })
+        }
+      }
+
+      // The timing tower: the running order, a few times a second
+      if (timingBoard && now - boardPaintedAt > 500 && camera.position.distanceTo(timingBoard.at) < 350 * M) {
+        boardPaintedAt = now
+        frameEvents |= EV_BOARD
+        const at = laps.map((lap, li) => {
+          const lapT = t + (lap.timestamps[0] - lapT0)
+          const i = bsearchFloor(lap.timestamps, lapT)
+          const pct = lap.distPct.length > i ? lap.distPct[i] : i / Math.max(1, lap.timestamps.length - 1)
+          return { li, lap, pct: pct > 0.98 && i < lap.timestamps.length / 4 ? pct - 1 : pct, elapsed: lap.timestamps[i] - lap.timestamps[0] }
+        }).sort((a, b) => b.pct - a.pct)
+        const leader = at[0]
+        // When the leader passed the point where each of the others is now
+        const leaderAt = (pct: number) => {
+          const d = leader.lap.distPct
+          if (!d.length) return leader.elapsed
+          let lo = 0, hi = d.length - 1
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (d[mid] < pct) lo = mid + 1; else hi = mid }
+          return leader.lap.timestamps[lo] - leader.lap.timestamps[0]
+        }
+        const clock = (sec: number) => `${Math.floor(sec / 60)}:${(sec % 60).toFixed(1).padStart(4, '0')}`
+        paintTimingBoard(timingBoard, at.map((a, k) => ({
+          label: `L${a.lap.lapNumber}`,
+          colour: getLapColor(a.lap.colorIndex),
+          gap: k === 0 ? 'LEADER' : `+${Math.max(0, a.elapsed - leaderAt(a.pct)).toFixed(3)}`,
+        })), clock(Math.max(0, leader.elapsed)))
+      }
+
+      const tBeforeDraw = performance.now()
       renderer.render(scene, camera)
+      if (statsOnRef.current) {
+        const tEnd = performance.now()
+        const s = stats
+        s.gaps[s.at] = frameMs
+        s.at = (s.at + 1) % s.gaps.length
+        s.cars += tCars - tFrameStart
+        s.rest += tBeforeDraw - tCars
+        s.draw += tEnd - tBeforeDraw
+        s.frames++
+        s.calls = renderer.info.render.calls
+        s.tris = renderer.info.render.triangles
+        const outside = prevCpuEnd ? tFrameStart - prevCpuEnd : 0
+        const heap = heapMb()
+        const gc = prevHeap && heap < prevHeap - 0.5 ? prevHeap - heap : 0
+        // The gap before this frame is the work of the frame before it and the
+        // wait before that one began — so that is the frame it is charged to
+        const late = tFrameStart - now            // how long after its vsync this frame's code began
+        if (frameMs > worstFrame.gap || now - worstFrame.at > 2000) {
+          // The gap is the frame before's own work plus the wait since it ended —
+          // this frame's `outside` — and whatever long task fell in that wait
+          const lt = longTaskRef.current
+          const task = lt.at > now - frameMs - 5 && lt.at <= now + 5 ? lt : null
+          worstFrame = { ...prevFrame, gap: frameMs, at: now, outside, late, betweenGc: gc,
+            taskMs: task ? task.ms : 0, taskName: task ? task.name : '',
+            renders: renderCountRef.current - lastRenders, extras: loadingExtrasRef.current ? 1 : 0 }
+        }
+        prevFrame = { gap: frameMs, cars: tCars - tFrameStart, rest: tBeforeDraw - tCars, draw: tEnd - tBeforeDraw,
+          outside, events: frameEvents, gc, at: now, late, betweenGc: 0, glName: slowGl.name, glMs: slowGl.ms, taskMs: 0, taskName: '', renders: 0, extras: 0 }
+        slowGl = { name: '', ms: 0 }
+        prevCpuEnd = tEnd; prevHeap = heap
+        if (now - s.shownAt > 500) paintStats(now)
+      }
+      frameEvents = 0
     }
     rafRef.current = requestAnimationFrame(animate)
     // Scene is ready — let the weather effect populate clouds / rain / fog
@@ -3454,12 +5523,18 @@ export default function Replay3DViewer() {
 
     return () => {
       loadCancelled = true
+      window.clearTimeout(placeholderTimer)
       cancelAnimationFrame(rafRef.current)
       ro.disconnect()
       sceneRef.current = null
       sunRef.current = null
       ambientRef.current = null
       roadMatRef.current = null
+      skyRef.current = null
+      envRT.dispose()
+      wallRT?.dispose()
+      carEnvMap = null
+      ownTextures.forEach(t => t.dispose())
       rainRef.current = null
       cloudGroupsRef.current = []
       carWheelsRef.current = []
@@ -3477,7 +5552,7 @@ export default function Replay3DViewer() {
     // modelKey, not openWheelCar: switching between two closed-wheel cars leaves
     // that flag unchanged and would keep the previous model on screen. The key
     // names every lap's model, so a swap in any one of them rebuilds.
-  }, [laps, tf, modelKey, isDark])
+  }, [laps, tf, modelKey, isDark, lightPhase])
 
   // ── Weather visuals ────────────────────────────────────────────────────────
   // Cloud cover follows Skies, rain follows Precipitation, visibility follows
@@ -3487,65 +5562,148 @@ export default function Replay3DViewer() {
     const scene = sceneRef.current
     if (!scene) return
     const c = conditions
+    // The blue hour in the dark theme, or the session's own hour with real
+    // track time on — see the scene effect
+    const blueHour = lightPhase !== 'day'
+    const night = lightPhase === 'night'
+    const isDark = false
 
     const overcast = c?.skies  != null ? c.skies / 3 : 0.30          // 0 clear … 1 overcast
     const rain     = c?.precip != null ? Math.min(1, c.precip / 25) : 0
-    const fogAmt   = Math.max(c?.fog != null ? Math.min(1, c.fog / 40) : 0, rain * 0.35, overcast * 0.12)
+    const fogAmt   = Math.max(c?.fog != null ? Math.min(1, c.fog / 40) : 0, rain * 0.35, overcast * 0.05)
     const wet      = Math.max(c?.wetness && c.wetness > 1 ? (c.wetness - 1) / 6 : 0, rain)
     const windRad  = c?.windDir ?? 0.9
     const windSpd  = c?.windVel ?? 3
+    // Trees move with it: a stir in a calm, a proper sway in a strong breeze
+    windUniforms.uWindStrength.value = 0.004 + Math.min(12, windSpd) * 0.0011
 
     // ── Sky, light and fog tint ──────────────────────────────────────────────
-    const sky = new THREE.Color(isDark ? SKY_DARK : SKY_LIGHT)
-      .lerp(new THREE.Color(isDark ? 0x232631 : 0x9aa3ad), overcast * 0.85)
+    const sky = new THREE.Color(night ? 0x0c1633 : blueHour ? 0x2a3f73 : SKY_LIGHT)
+      // Cloud turns the sky a softer, paler blue, not grey — grey only comes with rain
+      .lerp(new THREE.Color(isDark ? 0x232631 : 0xb2c4d6), overcast * 0.6)
       .lerp(new THREE.Color(isDark ? 0x15171d : 0x6d747d), rain * 0.60)
     ;(scene.background as THREE.Color).copy(sky)
+    const tones = skyColours(sky, blueHour)
+    // Dusky violet at the horizon all round; the warm glow is added towards the
+    // sun by the sky itself
+    if (blueHour) {
+      // Night: a deep navy overhead, a faint lighter band at the horizon
+      tones.top.set(night ? 0x060d24 : 0x21407a)
+      tones.horizon.set(night ? 0x2a3152 : 0x7a7a9c).lerp(new THREE.Color(night ? 0x22262f : 0x4a5060), overcast * 0.6)
+    }
+    const dome = skyRef.current
+    if (dome) {
+      dome.uniforms.topColor.value.copy(tones.top)
+      dome.uniforms.horizonColor.value.copy(tones.horizon)
+    }
+    // The haze is the horizon's colour, so distant hills fade into the sky
+    // instead of into a band of some other grey
     const fog = scene.fog as THREE.Fog
-    fog.color.copy(sky)
-    fog.near = 300 - 265 * fogAmt
-    fog.far  = 1200 - 960 * fogAmt
+    fog.color.copy(tones.horizon)
+    // In metres, not scene units: the scene is scaled to fit each circuit, so a
+    // fixed figure in units meant haze from 800 m at Spa and far less on a small
+    // track. From 180 m it starts, by a kilometre and a half the empty country
+    // beyond the circuit has gone into it.
+    const upm = tf?.unitsPerMetre ?? 0.2
+    fog.near = (180 - 120 * fogAmt) * upm
+    fog.far  = (1500 - 1150 * fogAmt) * upm
+    // The hills, which the fog does not reach, hazed most of the way to the horizon
+    for (const m of hillMatsRef.current) {
+      m.color.setScalar(0.45)
+      m.emissive.copy(tones.horizon).multiplyScalar(0.5)
+    }
 
     // Put the light where the session says the sun was. A fixed corner looked
     // the same at nine in the morning as at six in the evening; with the real
     // hour the shadows fall the way they did, and after dark it is the moon
     // standing in — dimmer, cooler and lower.
-    if (sunRef.current && c?.timeOfDay) {
-      const m = c.timeOfDay.match(/(\d{1,2}):(\d{2})\s*(am|pm)?/i)
-      if (m) {
-        let hour = Number(m[1]) % 12 + Number(m[2]) / 60
-        if (/pm/i.test(m[3] ?? '')) hour += 12
+    // With real track time on the session's hour is followed as it is; off, the
+    // light theme may be lit at a trial hour instead (SUN_HOUR_OVERRIDE)
+    const realHour = realTime ? sessionHour : null
+    const hour = realHour ?? (!blueHour && SUN_HOUR_OVERRIDE != null ? SUN_HOUR_OVERRIDE : hourOfDay(c?.timeOfDay))
+    // How far down towards the horizon the real sun is, 0 at noon height
+    let sunLow = 0
+    if (sunRef.current && hour != null) {
+      {
         // Noon overhead, sunrise and sunset on the horizon either side
         const ang = (hour - 6) / 12 * Math.PI
         const elev = Math.sin(ang), azim = Math.cos(ang)
-        // The direction is what carries the time of day. The height is held up:
-        // at ten to six the real sun sits on the horizon, and following that
-        // literally left the cars in near darkness with everything orange.
-        const night = elev <= 0.02
-        const h = 0.55 + Math.max(0, elev) * 0.45
-        sunRef.current.position.set(azim * 200, h * 240, 110)
-        sunRef.current.color.set(night ? 0xd6e2ff             // moonlight, cool
-          : elev < 0.25 ? 0xfff0dc                            // low sun, faintly warm
-          : 0xffffff)
+        if (realHour != null && !blueHour) {
+          // Real track time: as high as the sun really stands — some 62° at
+          // noon, a few degrees over the trees late in the afternoon
+          const angle = Math.max(4, Math.asin(Math.min(1, elev)) * 180 / Math.PI * 62 / 90) * Math.PI / 180
+          const flatX = azim * 200, flatZ = 110, flatLen = Math.hypot(flatX, flatZ)
+          sunDirRef.current.set(flatX / flatLen * Math.cos(angle), Math.sin(angle), flatZ / flatLen * Math.cos(angle))
+          sunLow = Math.max(0, 1 - angle / (30 * Math.PI / 180))
+        } else {
+          // The direction is what carries the time of day. The height is held
+          // up: at ten to six the real sun sits on the horizon, and following
+          // that literally left the cars in near darkness with everything orange.
+          const h = 0.55 + Math.max(0, elev) * 0.45
+          // A direction only: the animation loop places the light itself beside
+          // the followed car, where its shadows are drawn
+          sunDirRef.current.set(azim * 200, h * 240, 110).normalize()
+          if (elev < 0.25) sunLow = 0.5
+        }
+        // The moon at night, well up and across the sky from the sunset; just
+        // below the horizon at the blue hour, the light coming in flat
+        if (night) sunDirRef.current.set(-azim * 150, 170, -90).normalize()
+        else if (blueHour) sunDirRef.current.setY(0.16).normalize()
+        sunRef.current.color.set(night ? 0xc8d6ff                      // moonlight, cool
+          : sunLow > 0.6 ? 0xffc48c                                    // low sun, golden
+          : sunLow > 0.25 ? 0xffddb8                                   // afternoon, warm
+          : 0xfff4e5)
+        if (dome) {
+          dome.uniforms.sunDir.value.copy(sunDirRef.current)
+          dome.uniforms.sunColor.value.copy(sunRef.current.color)
+        }
       }
     }
-    if (sunRef.current)     sunRef.current.intensity     = (isDark ? 2.2 : 3.0) * (1 - 0.55 * overcast - 0.25 * rain)
-    if (ambientRef.current) ambientRef.current.intensity = (isDark ? 0.55 : 1.1) * (1 - 0.15 * overcast + 0.10 * rain)
-    // Wet asphalt reads darker than dry
-    if (roadMatRef.current) roadMatRef.current.color.set(isDark ? 0x26262c : 0x383840).multiplyScalar(1 - 0.35 * wet)
+    if (sunRef.current) {
+      // A low sun comes through more air: weaker, the sky taking over
+      sunRef.current.intensity = night ? 0.75 * (1 - 0.6 * overcast - 0.3 * rain)
+        : blueHour ? 1.7 * (1 - 0.6 * overcast - 0.3 * rain)
+        : DAY_SUN * (1 - 0.35 * sunLow) * (1 - 0.4 * overcast - 0.3 * rain)
+      // The afterglow's light: warm, rose-orange
+      if (blueHour && !night) sunRef.current.color.set(0xffa27a)
+    }
+    // Cloud scatters the sunlight it takes away: what the sun loses the sky gives
+    if (ambientRef.current) ambientRef.current.intensity = (night ? 1.25 : blueHour ? 1.9 : DAY_FILL) * (1 + 0.3 * overcast + 0.10 * rain)
+    // Behind cloud the sun is a brightness in the sky, not a disc
+    if (dome) {
+      // Sessions without a time of day still get the low light
+      if (blueHour && !night && sunDirRef.current.y > 0.2) sunDirRef.current.setY(0.16).normalize()
+      // No disc at the blue hour — the sun has set — but a wide glow where it
+      // went; at night only the faintest of it
+      dome.uniforms.sunStrength.value = blueHour ? 0 : (1 - 0.6 * overcast) * (1 - rain)
+      dome.uniforms.horizonGlow.value = blueHour ? (night ? 0.12 : 0.9) * (1 - 0.7 * overcast) * (1 - rain) : 0
+      if (blueHour && !night) {
+        dome.uniforms.sunColor.value.set(0xff6a3a)
+        dome.uniforms.sunDir.value.copy(sunDirRef.current).setY(0.02).normalize()
+      }
+    }
+    // Wet asphalt reads darker than dry, and shines
+    if (roadMatRef.current) {
+      roadMatRef.current.color.set(isDark ? 0x303032 : 0x3a3a3c).multiplyScalar((isDark ? 1.5 : 1.55) * (1 - 0.35 * wet))
+      roadMatRef.current.roughness = 1 - 0.65 * wet
+    }
 
     const group = new THREE.Group()
     scene.add(group)
 
     // ── Clouds ───────────────────────────────────────────────────────────────
-    // MeshBasicMaterial = unlit → brightness is driven purely by the sky tint
-    const cloudGeo = new THREE.SphereGeometry(1, 10, 6)
-    const cloudMat = new THREE.MeshBasicMaterial({
-      color: new THREE.Color(isDark ? 0x8f97ad : 0xf0f4ff)
-        .lerp(new THREE.Color(isDark ? 0x4a4f5e : 0x8b93a3), overcast * 0.75)
-        .lerp(new THREE.Color(isDark ? 0x30333d : 0x545a64), rain * 0.70),
-      transparent: true,
-      opacity: 0.55 + 0.35 * overcast,
-    })
+    // Billboards of drawn cumulus, a few to a cloud, always turned to the camera.
+    // Unlit: the drawing carries its own light, white on top and grey beneath,
+    // and the weather tints the whole of it.
+    // Violet-grey, lit from below by the afterglow
+    const cloudTint = new THREE.Color(night ? 0x444a5c : blueHour ? 0x8a7c9a : isDark ? 0x8f97ad : 0xffffff)
+      .lerp(new THREE.Color(isDark ? 0x4a4f5e : 0xd4dbe3), overcast * 0.6)
+      .lerp(new THREE.Color(isDark ? 0x30333d : 0x6a707a), rain * 0.70)
+    const cloudMats = cloudTextures().map(map => new THREE.SpriteMaterial({
+      // In the sky, not in the haze: the fog would swallow them at that distance
+      map, color: cloudTint, transparent: true, depthWrite: false, fog: false,
+      opacity: 0.8 + 0.2 * overcast,
+    }))
     const cloudR = (s: number) => { const x = Math.sin(s * 91.3 + 3.7) * 5471.2; return x - Math.floor(x) }
     const cloudCount = Math.round(6 + overcast * 30 + rain * 8)
     cloudGroupsRef.current = []
@@ -3559,20 +5717,19 @@ export default function Replay3DViewer() {
       const cg = new THREE.Group()
       cg.position.set(Math.sin(angle) * dist, 0, Math.cos(angle) * dist)
 
-      const body = new THREE.Mesh(cloudGeo, cloudMat)
-      body.position.y = cloudY
-      body.scale.set(mainR * 1.5, mainR * 0.22, mainR)
-      cg.add(body)
-
-      const numPuffs = 3 + Math.floor(cloudR(i + 30) * 3)
-      for (let b = 0; b < numPuffs; b++) {
-        const pr = mainR * (0.30 + cloudR(i * 7 + b + 2) * 0.22)
-        const puff = new THREE.Mesh(cloudGeo, cloudMat)
-        puff.position.set((cloudR(i * 7 + b) - 0.5) * mainR * 1.7,
-                          cloudY + mainR * 0.16,
-                          (cloudR(i * 7 + b + 1) - 0.5) * mainR * 0.6)
-        puff.scale.set(pr * 1.1, pr * 0.48, pr)
-        cg.add(puff)
+      // A main heap and a couple of smaller ones trailing off it
+      const parts = 2 + Math.floor(cloudR(i + 30) * 3)
+      for (let k = 0; k < parts; k++) {
+        const sprite = new THREE.Sprite(cloudMats[Math.floor(cloudR(i * 5 + k) * cloudMats.length) % cloudMats.length])
+        const size = mainR * (k === 0 ? 3.4 : 1.6 + cloudR(i * 7 + k) * 1.2)
+        sprite.scale.set(size, size * 0.5, 1)
+        sprite.position.set(
+          (cloudR(i * 7 + k + 1) - 0.5) * mainR * (k === 0 ? 0 : 3.2),
+          cloudY + (k === 0 ? 0 : (cloudR(i * 7 + k + 2) - 0.6) * mainR * 0.4),
+          (cloudR(i * 7 + k + 3) - 0.5) * mainR * (k === 0 ? 0 : 1.6))
+        // The heap in front draws over the wisps behind it
+        sprite.renderOrder = -k
+        cg.add(sprite)
       }
 
       group.add(cg)
@@ -3586,36 +5743,73 @@ export default function Replay3DViewer() {
     }
 
     // ── Rain ─────────────────────────────────────────────────────────────────
+    // Streaks with width and a soft edge, bright at the head and fading to the
+    // tail, slanted by the wind. Each drop's position is worked out in the vertex
+    // shader from its seed and the time, wrapped in a box round the camera, so
+    // thousands of them cost nothing on the CPU.
+    wetRef.current = wet
     if (rain > 0.01) {
-      const count  = Math.round(350 + rain * 1800)
       const rm = tf?.unitsPerMetre ?? 0.2
-      const box    = 60 * rm, height = 45 * rm   // metres around the camera
-      const streak = (0.4 + 0.7 * rain) * rm
-      const local  = new Float32Array(count * 3)
-      const world  = new Float32Array(count * 6)
+      const count = Math.round(2500 + rain * 7000)
+      const box = new THREE.Vector3(40 * rm, 30 * rm, 40 * rm)
+      const seed = new Float32Array(count * 4 * 3), corner = new Float32Array(count * 4 * 2)
+      const idx = new Uint32Array(count * 6)
       for (let i = 0; i < count; i++) {
-        local[i * 3]     = (Math.random() - 0.5) * box
-        local[i * 3 + 1] = (Math.random() - 0.5) * height
-        local[i * 3 + 2] = (Math.random() - 0.5) * box
+        const sx = Math.random() * box.x, sy = Math.random() * box.y, sz = Math.random() * box.z
+        for (let v = 0; v < 4; v++) {
+          seed.set([sx, sy, sz], (i * 4 + v) * 3)
+          corner.set([v === 0 || v === 3 ? -1 : 1, v < 2 ? 0 : 1], (i * 4 + v) * 2)
+        }
+        const b = i * 4
+        idx.set([b, b + 1, b + 2, b, b + 2, b + 3], i * 6)
       }
       const geo = new THREE.BufferGeometry()
-      const attr = new THREE.BufferAttribute(world, 3)
-      attr.setUsage(THREE.DynamicDrawUsage)
-      geo.setAttribute('position', attr)
-      const mesh = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({
-        color: isDark ? 0x8fa4c0 : 0xe4edf8,
-        transparent: true,
-        opacity: 0.14 + 0.16 * rain,
-        depthWrite: false,
-      }))
-      mesh.frustumCulled = false     // box follows the camera, bounds are meaningless
-      group.add(mesh)
-      rainRef.current = {
-        mesh, local, world, count, streak, box, height,
-        fall: (22 + 15 * rain) * rm,
-        dx: Math.sin(windRad) * windSpd * 0.8 * rm,
-        dz: Math.cos(windRad) * windSpd * 0.8 * rm,
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 4 * 3), 3))
+      geo.setAttribute('seed', new THREE.BufferAttribute(seed, 3))
+      geo.setAttribute('corner', new THREE.BufferAttribute(corner, 2))
+      geo.setIndex(new THREE.BufferAttribute(idx, 1))
+      const fall = (9 + 5 * rain) * rm
+      const uniforms = {
+        uTime: { value: 0 },
+        uBox: { value: box },
+        uVel: { value: new THREE.Vector3(Math.sin(windRad) * windSpd * 0.6 * rm, -fall, Math.cos(windRad) * windSpd * 0.6 * rm) },
+        uLen: { value: (0.55 + 0.35 * rain) * rm },
+        uWidth: { value: 0.02 * rm },
+        uColor: { value: new THREE.Color(isDark ? 0x8fa4c0 : 0xdfe7f0) },
+        uOpacity: { value: 0.35 + 0.25 * rain },
       }
+      const mesh = new THREE.Mesh(geo, new THREE.ShaderMaterial({
+        // Both sides: which way a streak faces depends on where the camera is
+        uniforms, transparent: true, depthWrite: false, side: THREE.DoubleSide,
+        vertexShader: `
+          uniform float uTime; uniform vec3 uBox; uniform vec3 uVel; uniform float uLen; uniform float uWidth;
+          attribute vec3 seed; attribute vec2 corner;
+          varying vec2 vCorner;
+          void main() {
+            vec3 local = mod(seed + uVel * uTime - cameraPosition, uBox) - uBox * 0.5;
+            vec3 head = cameraPosition + local;
+            vec3 dir = normalize(uVel);
+            vec3 toCam = normalize(cameraPosition - head);
+            vec3 side = normalize(cross(dir, toCam));
+            // Never thinner than a pixel and a half on screen: a real drop is a
+            // hair's width, and drawn that way it vanished altogether
+            float w = max(uWidth, length(cameraPosition - head) * 0.0026);
+            vec3 p = head - dir * uLen * corner.y + side * w * corner.x;
+            vCorner = corner;
+            gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+          }`,
+        fragmentShader: `
+          uniform vec3 uColor; uniform float uOpacity;
+          varying vec2 vCorner;
+          void main() {
+            float across = 1.0 - abs(vCorner.x);
+            float along = 1.0 - vCorner.y;
+            gl_FragColor = vec4(uColor, uOpacity * across * across * along);
+          }`,
+      }))
+      mesh.frustumCulled = false     // wrapped round the camera, bounds are meaningless
+      group.add(mesh)
+      rainRef.current = { mesh, uniforms }
     } else {
       rainRef.current = null
     }
@@ -3632,7 +5826,7 @@ export default function Replay3DViewer() {
         else if (mat) (mat as THREE.Material).dispose()
       })
     }
-  }, [sceneEpoch, conditions, isDark])
+  }, [sceneEpoch, conditions, isDark, lightPhase, realTime, sessionHour])
 
   // ── HUD proportional scaling — shrinks pills when container is narrow ───────
   // Depends on `loading` as well: the loading branch unmounts the canvas container,
@@ -3667,6 +5861,14 @@ export default function Replay3DViewer() {
     if (!el) return
     const onWheel = (e: WheelEvent) => {
       e.preventDefault()   // don't scroll the panel behind the viewer
+      if (cameraModeRef.current === 'track') {
+        // From half again as far out as the whole circuit down to ten metres
+        // from the ground, in steps that feel the same at any height
+        const t = trackOrbitRef.current
+        const nearest = (10 * t.metre) / Math.max(1e-6, t.radius * 2.2)
+        t.zoom = Math.min(1.5, Math.max(nearest, t.zoom * Math.exp(e.deltaY * 0.0015)))
+        return
+      }
       const next = zoomRef.current * Math.exp(e.deltaY * 0.0012)
       zoomRef.current = Math.min(3, Math.max(0.35, next))
       // Scrolled back to where it started, the reset button goes away again
@@ -3684,20 +5886,47 @@ export default function Replay3DViewer() {
     const el = mountRef.current
     if (!el) return
 
-    let drag: { x: number; y: number } | null = null
+    let drag: { x: number; y: number; button: number } | null = null
 
     const move = (e: MouseEvent) => {
       if (!drag) return
+      if (cameraModeRef.current === 'track' && drag.button === 2) {
+        // The ground follows the mouse: dragged right, the circuit moves right.
+        // A pixel is as much ground as the view spans at the point it looks at.
+        const t = trackOrbitRef.current
+        const perPixel = t.dist * 2 * Math.tan(22.5 * Math.PI / 180) / Math.max(1, el.clientHeight)
+        const dx = (e.clientX - drag.x) * perPixel, dy = (e.clientY - drag.y) * perPixel
+        // Screen right and screen up, laid flat on the ground; a view tipped
+        // towards the horizon moves further per pixel up the screen
+        const rightX = Math.cos(t.yaw), rightZ = -Math.sin(t.yaw)
+        const upX = -Math.sin(t.yaw), upZ = -Math.cos(t.yaw)
+        const tilt = 1 / Math.max(0.35, Math.sin(t.pitch))
+        t.panX += -rightX * dx + upX * dy * tilt
+        t.panZ += -rightZ * dx + upZ * dy * tilt
+        // Not so far that the circuit is lost off the edge
+        const reach = t.radius * 1.5, len = Math.hypot(t.panX, t.panZ)
+        if (len > reach) { t.panX *= reach / len; t.panZ *= reach / len }
+        drag = { x: e.clientX, y: e.clientY, button: drag.button }
+        return
+      }
+      if (cameraModeRef.current === 'track') {
+        const t = trackOrbitRef.current
+        t.yaw -= (e.clientX - drag.x) * 0.005
+        // From nearly level to straight down
+        t.pitch = Math.max(0.12, Math.min(1.5, t.pitch + (e.clientY - drag.y) * 0.005))
+        drag = { x: e.clientX, y: e.clientY, button: drag.button }
+        return
+      }
       const o = orbitRef.current
       o.yaw -= (e.clientX - drag.x) * 0.006
       // Stops short of straight overhead and of going under the circuit, where
       // there is nothing to see and the up vector flips
       o.pitch = Math.max(-0.2, Math.min(1.35, o.pitch + (e.clientY - drag.y) * 0.005))
-      drag = { x: e.clientX, y: e.clientY }
+      drag = { x: e.clientX, y: e.clientY, button: drag.button }
     }
 
     const up = (e: MouseEvent) => {
-      if (e.button !== 1) return
+      if (!drag || e.button !== drag.button) return
       drag = null
       el.style.cursor = ''
       document.removeEventListener('mousemove', move)
@@ -3705,10 +5934,20 @@ export default function Replay3DViewer() {
     }
 
     const down = (e: MouseEvent) => {
-      if (e.button !== 1) return
+      // Right mouse only moves the track camera; everywhere else it does nothing
+      const pan = e.button === 2 && cameraModeRef.current === 'track'
+      if (e.button !== 1 && !pan) return
+      if (drag) return
       e.preventDefault()   // no middle-click autoscroll
-      drag = { x: e.clientX, y: e.clientY }
-      if (cameraModeRef.current !== 'free') {
+      drag = { x: e.clientX, y: e.clientY, button: e.button }
+      if (pan) {
+        el.style.cursor = 'move'
+        document.addEventListener('mousemove', move)
+        document.addEventListener('mouseup', up)
+        return
+      }
+      // The track camera stays itself and turns; the others give way to the free one
+      if (cameraModeRef.current !== 'free' && cameraModeRef.current !== 'track') {
         orbitRef.current.init = true
         cameraModeRef.current = 'free'
         setCameraMode('free')
@@ -3721,12 +5960,16 @@ export default function Replay3DViewer() {
 
     // Chrome raises autoscroll on auxclick even with mousedown defaulted away
     const aux = (e: MouseEvent) => { if (e.button === 1) e.preventDefault() }
+    // No context menu at the end of a right-button drag in the track view
+    const menu = (e: MouseEvent) => { if (cameraModeRef.current === 'track') e.preventDefault() }
 
     el.addEventListener('mousedown', down)
     el.addEventListener('auxclick', aux)
+    el.addEventListener('contextmenu', menu)
     return () => {
       el.removeEventListener('mousedown', down)
       el.removeEventListener('auxclick', aux)
+      el.removeEventListener('contextmenu', menu)
       document.removeEventListener('mousemove', move)
       document.removeEventListener('mouseup', up)
       el.style.cursor = ''
@@ -3739,11 +5982,20 @@ export default function Replay3DViewer() {
   const resetCamera = useCallback(() => {
     zoomRef.current = 1
     orbitRef.current = { yaw: 0, pitch: 0.25, radius: 0, init: true }
+    // The track view looks at the middle of the circuit again
+    trackOrbitRef.current.panX = 0
+    trackOrbitRef.current.panZ = 0
+    trackOrbitRef.current.zoom = 1
     cameraModeRef.current = 'chase'
     setCameraMode('chase')
     cameraMovedRef.current = false
     setCameraMoved(false)
   }, [])
+
+  // A new selection starts from the rear camera at its usual distance, whatever
+  // view the last one was left in
+  const selectionKey = selectedLapKeys.join(',')
+  useEffect(() => { resetCamera() }, [selectionKey, resetCamera])
 
   // ── Playback controls ──────────────────────────────────────────────────────
   const togglePlay = useCallback(() => {
@@ -3759,6 +6011,24 @@ export default function Replay3DViewer() {
       return !p
     })
   }, [setCrosshairTime])
+
+  // P shows and hides the frame diagnostics — switched off. Uncomment this, the
+  // long-task observer near the top and the overlay in the markup to have it
+  // back; the measuring in the animation loop only runs while it is shown.
+  // useEffect(() => {
+  //   const onKey = (e: KeyboardEvent) => {
+  //     if (e.code !== 'KeyP' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
+  //     const t = e.target as HTMLElement | null
+  //     if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return
+  //     statsOnRef.current = !statsOnRef.current
+  //     if (statsRef.current) {
+  //       statsRef.current.hidden = !statsOnRef.current
+  //       if (statsOnRef.current) statsRef.current.textContent = 'Messe…'
+  //     }
+  //   }
+  //   window.addEventListener('keydown', onKey)
+  //   return () => window.removeEventListener('keydown', onKey)
+  // }, [])
 
   // Space bar toggles playback while the 3D view is open — ignored while typing,
   // and preventDefault stops it from scrolling or re-triggering a focused button
@@ -3780,6 +6050,11 @@ export default function Replay3DViewer() {
   const lapDuration = tMax - tMin || 1
   const sliderVal = Math.round(((currentT - tMin) / lapDuration) * 1000)
   const sliderPct = sliderVal / 10  // 0–100, for CSS width/left
+  // The range input is left to itself (see currentT): put it where the slider
+  // was put by hand whenever that changes
+  useEffect(() => {
+    if (sliderInputRef.current) sliderInputRef.current.value = String(sliderVal)
+  }, [sliderVal])
 
   const formatTime = (t: number) => {
     const s = Math.max(0, t - tMin)
@@ -3816,65 +6091,34 @@ export default function Replay3DViewer() {
         <div className="absolute top-2 right-2 flex gap-1 select-none">
           {(['lap', 'telemetry', 'delta'] as const).map(m => (
             <button key={m} onClick={() => setLineMode(m)}
-              className={`text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors ${
-                lineMode === m
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-black/45 text-white/55 hover:text-white hover:bg-black/65'
-              }`}
+              className={`lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5 ${lineMode === m ? 'lg-on' : ''}`}
               title={t(m === 'lap' ? 'lineByLap' : m === 'telemetry' ? 'lineByPedals' : 'lineByDelta')}>
               {m === 'lap' ? 'LAP' : m === 'telemetry' ? 'PEDALS' : 'DELTA'}
             </button>
           ))}
           <span className="w-2" />
-          {(['chase', 'cockpit', 'front', 'tv'] as const).map(mode => (
+          {(['chase', 'cockpit', 'front', 'tv', 'track'] as const).map(mode => (
             <button key={mode} onClick={() => setCameraMode(mode)}
-              className={`text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors ${
-                cameraMode === mode
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-black/45 text-white/55 hover:text-white hover:bg-black/65'
-              }`}>
-              {mode === 'chase' ? 'REAR' : mode === 'cockpit' ? 'HOOD' : mode === 'front' ? 'FRONT' : 'TV'}
+              className={`lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5 ${cameraMode === mode ? 'lg-on' : ''}`}>
+              {mode === 'chase' ? 'REAR'
+                : mode === 'cockpit' ? (laps[followIdx] && modelFor(laps[followIdx].lapKey).openWheel ? 'HALO' : 'HOOD') :mode === 'front' ? 'FRONT' : mode === 'tv' ? 'TV' : 'TRACK'}
             </button>
           ))}
           {cameraMoved && (
             <button onClick={resetCamera} title={t('resetCamera')}
-              className="text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors bg-black/45 text-white/55 hover:text-white hover:bg-black/65">
+              className="lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5">
               RESET
             </button>
           )}
-        </div>
-
-        {/* Line colouring and camera, one row. Not stacked: the weather card
-            sits directly underneath and swallowed the second row. */}
-        <div className="absolute top-2 right-2 flex gap-1 select-none">
-          {(['lap', 'telemetry', 'delta'] as const).map(m => (
-            <button key={m} onClick={() => setLineMode(m)}
-              className={`text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors ${
-                lineMode === m
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-black/45 text-white/55 hover:text-white hover:bg-black/65'
-              }`}
-              title={t(m === 'lap' ? 'lineByLap' : m === 'telemetry' ? 'lineByPedals' : 'lineByDelta')}>
-              {m === 'lap' ? 'LAP' : m === 'telemetry' ? 'PEDALS' : 'DELTA'}
-            </button>
-          ))}
           <span className="w-2" />
-          {(['chase', 'cockpit', 'front', 'tv'] as const).map(mode => (
-            <button key={mode} onClick={() => setCameraMode(mode)}
-              className={`text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors ${
-                cameraMode === mode
-                  ? 'bg-primary text-primary-foreground'
-                  : 'bg-black/45 text-white/55 hover:text-white hover:bg-black/65'
-              }`}>
-              {mode === 'chase' ? 'REAR' : mode === 'cockpit' ? 'HOOD' : mode === 'front' ? 'FRONT' : 'TV'}
-            </button>
-          ))}
-          {cameraMoved && (
-            <button onClick={resetCamera} title={t('resetCamera')}
-              className="text-[8px] font-bold rounded px-1.5 py-0.5 transition-colors bg-black/45 text-white/55 hover:text-white hover:bg-black/65">
-              RESET
-            </button>
-          )}
+          {/* Real track time: lit for the hour the session was run at */}
+          <button onClick={() => setRealTime(v => !v)}
+            title={sessionHour != null
+              ? `Real track time${conditions?.timeOfDay ? ` — ${conditions.timeOfDay}` : ''}`
+              : 'Real track time — this session reports no time of day'}
+            className={`lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5 ${realTime ? 'lg-on' : ''}`}>
+            REAL TIME
+          </button>
         </div>
 
 
@@ -3886,10 +6130,8 @@ export default function Replay3DViewer() {
             Shows the lap the camera follows; values are written straight to the
             DOM each frame like the rest of the HUD. */}
         {laps.length > 0 && (() => {
-          const bg     = isDark ? 'rgba(14,16,22,0.62)'    : 'rgba(255,255,255,0.62)'
-          const border = isDark ? 'rgba(255,255,255,0.10)' : 'rgba(15,23,42,0.09)'
-          const txt    = isDark ? 'rgba(255,255,255,0.92)' : 'rgba(15,23,42,0.92)'
-          const dim    = isDark ? 'rgba(255,255,255,0.42)' : 'rgba(15,23,42,0.45)'
+          const txt    = isDark ? 'rgba(255,255,255,0.96)' : 'rgba(15,23,42,0.95)'
+          const dim    = isDark ? 'rgba(255,255,255,0.66)' : 'rgba(15,23,42,0.64)'
           const tyre = (corner: Corner) => (
             <div className="flex flex-col items-center gap-0.5">
               <div className="text-[7px] font-bold tracking-widest" style={{ color: dim }}>{corner}</div>
@@ -3904,7 +6146,7 @@ export default function Replay3DViewer() {
               <div className="flex gap-[1px]">
                 {[0, 1, 2].map(b => (
                   <div key={b} className="relative overflow-hidden"
-                    style={{ width: 17, height: 16, borderRadius: 2, background: '#141414' }}>
+                    style={{ width: 17, height: 16, borderRadius: 3, background: 'rgba(20,20,20,0.85)' }}>
                     <div
                       ref={el => { tyreBandRefs.current[corner][b] = el }}
                       className="absolute inset-x-0 bottom-0"
@@ -3921,15 +6163,8 @@ export default function Replay3DViewer() {
             </div>
           )
           return (
-            <div className="pointer-events-none select-none rounded-xl overflow-hidden"
-              style={{
-                order: 2, width: CARD_W,
-                background: bg,
-                backdropFilter: 'blur(14px) saturate(1.3)',
-                WebkitBackdropFilter: 'blur(14px) saturate(1.3)',
-                border: `1px solid ${border}`,
-                boxShadow: isDark ? '0 6px 20px rgba(0,0,0,0.40)' : '0 6px 18px rgba(15,23,42,0.13)',
-              }}>
+            <div className="lg-glass lg-regular pointer-events-none select-none rounded-2xl overflow-hidden"
+              style={{ order: 2, width: CARD_W }}>
               <button
                 onClick={() => setTyresOpen(o => !o)}
                 className="pointer-events-auto w-full flex items-center gap-1 px-2 py-1.5 cursor-pointer">
@@ -3979,11 +6214,9 @@ export default function Replay3DViewer() {
           if (c.timeOfDay) rows.push([t('wTime'), c.timeOfDay])
           if (!rows.length && c.trackTemp == null && !sky) return null
 
-          const bg     = isDark ? 'rgba(14,16,22,0.62)'     : 'rgba(255,255,255,0.62)'
-          const border = isDark ? 'rgba(255,255,255,0.10)'  : 'rgba(15,23,42,0.09)'
-          const line   = isDark ? 'rgba(255,255,255,0.08)'  : 'rgba(15,23,42,0.07)'
-          const txt    = isDark ? 'rgba(255,255,255,0.92)'  : 'rgba(15,23,42,0.92)'
-          const dim    = isDark ? 'rgba(255,255,255,0.42)'  : 'rgba(15,23,42,0.45)'
+          const line   = isDark ? 'rgba(255,255,255,0.12)'  : 'rgba(15,23,42,0.12)'
+          const txt    = isDark ? 'rgba(255,255,255,0.96)'  : 'rgba(15,23,42,0.95)'
+          const dim    = isDark ? 'rgba(255,255,255,0.66)'  : 'rgba(15,23,42,0.64)'
           const accent = kind === 'rain' ? (isDark ? '#7dd3fc' : '#0ea5e9')
                        : kind === 'cloud' ? (isDark ? '#a1adc0' : '#64748b')
                        : (isDark ? '#fcd34d' : '#f59e0b')
@@ -3996,15 +6229,8 @@ export default function Replay3DViewer() {
           )
 
           return (
-            <div className="pointer-events-none select-none rounded-xl overflow-hidden"
-              style={{
-                order: 1, width: weatherOpen ? CARD_W : 'auto',
-                background: bg,
-                backdropFilter: 'blur(14px) saturate(1.3)',
-                WebkitBackdropFilter: 'blur(14px) saturate(1.3)',
-                border: `1px solid ${border}`,
-                boxShadow: isDark ? '0 6px 20px rgba(0,0,0,0.40)' : '0 6px 18px rgba(15,23,42,0.13)',
-              }}>
+            <div className="lg-glass lg-regular pointer-events-none select-none rounded-2xl overflow-hidden"
+              style={{ order: 1, width: weatherOpen ? CARD_W : 'auto' }}>
 
               {/* Header doubles as the collapse toggle — collapsed it keeps just the
                   glyph and the sky, so the sky stays visible without the full card */}
@@ -4052,6 +6278,15 @@ export default function Replay3DViewer() {
 
         </div>
 
+        {/* Frame diagnostics — toggled with P, written by the animation loop.
+            Switched off, see the P key handler.
+        <div ref={el => {
+          statsRef.current = el
+          if (el) el.hidden = !statsOnRef.current
+        }}
+          className="absolute left-2 pointer-events-none select-none rounded-md px-2 py-1 font-mono text-[10px] leading-snug"
+          style={{ top: 132, background: 'rgba(10,12,16,0.72)', color: '#e8edf2', zIndex: 5 }} /> */}
+
         {/* Track minimap — top-left, bare SVG on canvas */}
         {trackMapData && (
           <div className="absolute top-2 left-2 pointer-events-none select-none">
@@ -4093,14 +6328,12 @@ export default function Replay3DViewer() {
                 ? `${Math.floor(lapTime / 60)}:${(lapTime % 60).toFixed(3).padStart(6, '0')}`
                 : null
               // Theme-aware color tokens
-              const pillBg   = isDark ? 'rgba(10,10,12,0.90)'   : 'rgba(255,255,255,0.93)'
               const textMain = isDark ? 'rgba(255,255,255,1)'    : 'rgba(15,23,42,0.95)'
-              const textDim  = isDark ? 'rgba(255,255,255,0.30)' : 'rgba(15,23,42,0.40)'
-              const divCol   = isDark ? 'rgba(255,255,255,0.07)' : 'rgba(0,0,0,0.07)'
-              const canvasBg = isDark ? 'rgba(0,0,0,0.40)'       : 'rgba(0,0,0,0.04)'
-              const stripBg  = isDark ? 'rgba(0,0,0,0.58)'       : 'rgba(255,255,255,0.84)'
-              const stripTxt = isDark ? 'rgba(255,255,255,0.82)' : 'rgba(15,23,42,0.85)'
-              const stripSub = isDark ? 'rgba(255,255,255,0.52)' : 'rgba(15,23,42,0.60)'
+              const textDim  = isDark ? 'rgba(255,255,255,0.62)' : 'rgba(15,23,42,0.62)'
+              const divCol   = isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.12)'
+              const canvasBg = isDark ? 'rgba(0,0,0,0.18)'       : 'rgba(255,255,255,0.25)'
+              const stripTxt = isDark ? 'rgba(255,255,255,0.95)' : 'rgba(15,23,42,0.95)'
+              const stripSub = isDark ? 'rgba(255,255,255,0.72)' : 'rgba(15,23,42,0.72)'
               return (
                 <div key={lap.lapKey} className="flex flex-col gap-0.5" style={{ width: 320 }}>
 
@@ -4108,15 +6341,11 @@ export default function Replay3DViewer() {
                   <div
                     onClick={() => setFollowIdx(li)}
                     title={followIdx === li ? t('cameraFollows') : t('cameraFollow')}
-                    className={`relative flex items-center gap-1.5 px-2 py-0.5 rounded-lg pointer-events-auto ${
-                      followIdx === li ? '' : 'cursor-pointer'
+                    className={`lg-glass lg-regular relative flex items-center gap-1.5 px-2 py-0.5 rounded-full pointer-events-auto ${
+                      followIdx === li ? 'lg-ring' : 'cursor-pointer'
                     }`}
-                    style={{
-                      background: stripBg,
-                      backdropFilter: 'blur(6px)',
-                      // The followed lap is outlined in its own colour
-                      boxShadow: followIdx === li ? `inset 0 0 0 1.5px ${lapColor}` : 'none',
-                    }}>
+                    // The followed lap is outlined in its own colour
+                    style={{ '--lg-ring': lapColor } as React.CSSProperties}>
                     <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: lapColor }} />
                     <span className="text-[10px] font-bold tracking-wider uppercase" style={{ color: stripTxt }}>L{lap.lapNumber}</span>
                     {followIdx === li && (
@@ -4153,8 +6382,8 @@ export default function Replay3DViewer() {
                   </div>
 
                   {/* Main pill */}
-                  <div className="flex items-stretch rounded-xl overflow-hidden"
-                    style={{ background: pillBg, borderTop: `2px solid ${lapColor}`, boxShadow: isDark ? 'none' : '0 2px 12px rgba(0,0,0,0.10)' }}>
+                  <div className="lg-glass lg-regular flex items-stretch rounded-2xl overflow-hidden"
+                    style={{ borderTop: `2px solid ${lapColor}` }}>
 
                     {/* Left accent stripe */}
                     <div className="w-1 shrink-0" style={{ background: lapColor }} />
@@ -4229,15 +6458,15 @@ export default function Replay3DViewer() {
             knob sat. */}
         <div className="group/seek relative h-5 px-3 pt-3">
           <div className="relative h-[4px] rounded-full" style={{ background: isDark ? 'rgba(255,255,255,0.13)' : 'rgba(0,0,0,0.10)' }}>
-            <div className="absolute inset-y-0 left-0 rounded-full bg-primary transition-none" style={{ width: `${sliderPct}%` }} />
-            <div className="absolute top-1/2 w-3 h-3 bg-primary rounded-full shadow-md pointer-events-none transition-transform group-hover/seek:scale-125"
+            <div ref={sliderFillRef} className="absolute inset-y-0 left-0 rounded-full bg-primary transition-none" style={{ width: `${sliderPct}%` }} />
+            <div ref={sliderKnobRef} className="absolute top-1/2 w-3 h-3 bg-primary rounded-full shadow-md pointer-events-none transition-transform group-hover/seek:scale-125"
               style={{
                 left: `${sliderPct}%`, transform: 'translate(-50%, -50%)',
                 boxShadow: `0 0 0 2px ${isDark ? 'rgba(20,22,28,0.9)' : 'rgba(255,255,255,0.95)'}, 0 1px 3px rgba(0,0,0,0.35)`,
               }} />
           </div>
           {/* Transparent range input layered on top for native drag */}
-          <input type="range" min={0} max={1000} value={sliderVal}
+          <input ref={sliderInputRef} type="range" min={0} max={1000} defaultValue={sliderVal}
             onChange={e => {
               const pct = Number(e.target.value) / 1000
               const t = tMin + pct * lapDuration
@@ -4317,7 +6546,7 @@ export default function Replay3DViewer() {
 
           {/* Where you are, and how much lap there is */}
           <span className="justify-self-end text-[11px] font-mono tabular-nums whitespace-nowrap">
-            {formatTime(currentT)}
+            <span ref={clockRef}>{formatTime(currentT)}</span>
             <span className="opacity-45"> / {formatTime(tMax)}</span>
           </span>
         </div>

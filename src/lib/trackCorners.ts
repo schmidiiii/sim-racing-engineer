@@ -1,3 +1,5 @@
+import { storedTrack } from '@/lib/trackGeometry'
+
 // Corner data for iRacing tracks.
 // Sourced from official track guides, Wikipedia, and motorsport-reference.com.
 // Two layers:
@@ -53,11 +55,22 @@ const COUNT_DB: { key: string; layouts: Record<string, number>; default: number 
   { key: 'okayama',                layouts: { short: 8 },                       default: 12 },
 ]
 
-// GPS coordinate matching is intentionally not used — individual corner GPS
-// coordinates are not available from any public source with sufficient accuracy.
-// Corner positions are derived from the lap telemetry GPS trace instead.
-export function getCornersForTrack(_trackName: string): CornerDef[] | null {
-  return null
+// Individual corner coordinates used to be unavailable from any public source,
+// so corner positions were derived from the lap's own GPS trace and numbered
+// through. iRacing prints the numbers on its own track maps, and those are
+// public — where a stored track carries them, they are the real thing: the
+// circuit's own numbering, and its names where it has them.
+export function getCornersForTrack(trackId: number | null | undefined): CornerDef[] | null {
+  const stored = storedTrack(trackId)
+  if (!stored?.corners?.length) return null
+  return stored.corners.map((c, i) => ({
+    // "3" is a number, "Griffins Bend" is a name; a circuit numbers what it
+    // numbers and names what it names, and both appear on the same map
+    turn: /^\d+$/.test(c.label) ? Number(c.label) : i + 1,
+    name: /^\d+$/.test(c.label) ? undefined : c.label,
+    lat: c.lat,
+    lon: c.lon,
+  }))
 }
 
 /** Returns the known corner count for a track+layout, or null if unknown. */

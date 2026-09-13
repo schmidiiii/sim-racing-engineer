@@ -36,6 +36,30 @@ export const ORTHO_SOURCES = [
       + '?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=IMAGES_DOP_20_RGB&STYLES=&CRS=EPSG:4326'
       + `&BBOX=${[south, west, north, east].join(',')}&WIDTH=${w}&HEIGHT=${h}&FORMAT=image/png`,
   },
+  {
+    name: 'USGS NAIP',
+    // Every circuit in the United States, from one service: Watkins Glen, Road
+    // America, Road Atlanta, Summit Point, Charlotte, Miami, Portland, Lanier.
+    // 30 cm per pixel, and a work of the US government — public domain, so no
+    // permission to ask and nothing to attribute.
+    //
+    // Listed last: where a national service also covers the ground it is the
+    // sharper of the two, and `pickSource` takes the first match.
+    covers: b => b.lat > 24 && b.lat < 50 && b.lon > -125 && b.lon < -66,
+    // Its white lines do not survive the resolution, but the grass beside the
+    // circuit is unmistakable — see findMaterialEdge
+    edge: 'material',
+    // A change of material is a far stronger signal than a painted line, so the
+    // bar for believing one sits lower on its own scale
+    minRidge: 12,
+    // The ImageServer's own export endpoint rather than its WMS face: it takes
+    // the bounding box in the order everything else here uses and answers with
+    // the image directly.
+    url: ([west, south, east, north], w, h) =>
+      'https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer/exportImage'
+      + `?bbox=${[west, south, east, north].join(',')}&bboxSR=4326&imageSR=4326`
+      + `&size=${w},${h}&format=png&f=image`,
+  },
 ]
 
 export function pickSource(lat, lon) {
@@ -183,6 +207,58 @@ export const luminance = ([r, g, b]) => 0.299 * r + 0.587 * g + 0.114 * b
 // pixel wide, it still lifts the pixels it touches well clear of the tarmac
 // around them. So this looks for that ridge — brightness above the local
 // surroundings — rather than for a change of surface.
+/** Is this pixel made ground — tarmac, concrete, paint — rather than grass or
+ *  gravel? Saturation and hue only, deliberately not brightness: the asphalt at
+ *  an American road course photographs at 150–195 where European tarmac sits at
+ *  90–130, and a brightness band tuned for one throws away the other. Grass is
+ *  green (its green channel leads) and gravel is warm; both are saturated, and
+ *  made ground is not. */
+export const isMadeGround = ([r, g, b]) => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b)
+  return mx > 60 && (mx ? (mx - mn) / mx : 0) < 0.16 && g < r + 10
+}
+
+const saturation = ([r, g, b]) => {
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b)
+  return mx ? (mx - mn) / mx : 0
+}
+
+/** Find the edge as a change of material, for circuits whose run-off is grass.
+ *
+ *  The painted-edge search below cannot be used everywhere: it needs imagery
+ *  sharp enough for the white line to lift the pixels it touches, and the US
+ *  national imagery is not — measured across Watkins Glen, the line stands
+ *  eleven levels above the tarmac where the threshold for believing it is fifty.
+ *  What that imagery does show plainly is grass against asphalt.
+ *
+ *  Walks outward until the surface has been something other than made ground for
+ *  `RUN` metres — one wheel-width of gravel is a measurement, one stray dark
+ *  pixel is not. Returns null when the centre itself is not on made ground,
+ *  which means the centreline is off the road here and nothing measured from it
+ *  would mean anything.
+ */
+export function findMaterialEdge(profile, step, minM, maxM) {
+  const RUN = Math.max(3, Math.round(1 / step))
+  if (!isMadeGround(profile[0])) return null
+  let run = 0, at = null
+  for (let i = 1; i < profile.length && i * step <= maxM + RUN * step; i++) {
+    if (isMadeGround(profile[i])) run = 0
+    else if (++run >= RUN) { at = (i - RUN + 1) * step; break }
+  }
+  if (at == null || at < minM) return null
+  // How clear the change was, as the analogue of the paint search's ridge: the
+  // ground beyond the edge against the surface just inside it
+  const inside = [], beyond = []
+  for (let i = 1; i <= RUN; i++) {
+    const a = profile[Math.max(0, Math.round(at / step) - i)]
+    const b = profile[Math.min(profile.length - 1, Math.round(at / step) + i)]
+    if (a) inside.push(saturation(a))
+    if (b) beyond.push(saturation(b))
+  }
+  const mean = a => a.reduce((s, v) => s + v, 0) / Math.max(1, a.length)
+  return { at: Math.min(at, maxM), ridge: (mean(beyond) - mean(inside)) * 100 }
+}
+
 export function findPaintedEdge(profile, step, minM, maxM) {
   const n = profile.length
   const lo = Math.round(minM / step), hi = Math.min(n - 1, Math.round(maxM / step))

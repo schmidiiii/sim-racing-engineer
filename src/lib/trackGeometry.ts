@@ -38,6 +38,12 @@ export interface StoredTrack {
   /** [lat, lon] pairs, evenly spaced, ordered around the lap */
   centreline: [number, number][]
   /**
+   * The corners as iRacing names them, from the numbers printed on its own track
+   * map. `pct` is the position round the lap, the coordinates are on the road —
+   * the printed number sits well to one side of it so as to stay readable.
+   */
+  corners?: { label: string; pct: number; lat: number; lon: number }[]
+  /**
    * The pit lane, traced from telemetry: iRacing flags every sample where the
    * car is on pit road, so any lap that went through the pits drives it out.
    */

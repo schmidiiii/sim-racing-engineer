@@ -17,6 +17,9 @@ interface Corner {
   dist: number      // 0–1 lap distance
   minSpeed: number  // km/h
   sampleIdx: number // index in speed sample array
+  /** What the circuit calls it — "8", or "Griffins Bend". Absent when the
+   *  corners were found in the telemetry rather than read off a track map. */
+  label?: string
 }
 
 interface LapCorners {
@@ -53,7 +56,12 @@ function matchDatabaseCorners(
       if (Math.abs(speedDistPct[i] - dist) < 0.06 && speedKmh[i] < minSpeed)
         minSpeed = speedKmh[i]
     }
-    return { dist, minSpeed: minSpeed === Infinity ? 0 : minSpeed, sampleIdx: bestIdx }
+    return {
+      dist,
+      minSpeed: minSpeed === Infinity ? 0 : minSpeed,
+      sampleIdx: bestIdx,
+      label: c.name ?? `T${c.turn}`,
+    }
   }).sort((a, b) => a.dist - b.dist)
 }
 
@@ -203,7 +211,9 @@ function buildChartData(
 
   return ref.corners.map((refCorner, idx) => {
     const row: { label: string; dist: number; [key: string]: number | string } = {
-      label: `T${idx + 1}`,
+      // The circuit's own name for it where the track map gave one, otherwise
+      // counted through as before
+      label: refCorner.label ?? `T${idx + 1}`,
       dist: refCorner.dist,
     }
     for (const lap of allLaps) {
@@ -300,8 +310,9 @@ export default function CornerSpeed() {
           const gpsDistPct = latData?.lap_dist_pct ?? speedData.lap_dist_pct
           const trackName = sess.track ?? ''
 
-          // Priority 1: GPS database match (known corners by real-world coordinates)
-          const dbCorners: CornerDef[] | null = lat.length > 10 ? getCornersForTrack(trackName) : null
+          // Priority 1: the circuit's own corners, from its stored track map,
+          // matched to the lap by where they are on the ground
+          const dbCorners: CornerDef[] | null = lat.length > 10 ? getCornersForTrack(sess.track_id) : null
           // Priority 2: curvature with known count; Priority 3: pure curvature
           const targetCount = dbCorners ? null : getTrackCornerCount(trackName)
           const corners = dbCorners

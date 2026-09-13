@@ -14,12 +14,14 @@ const vh = Buffer.alloc(nv * 144); fs.readSync(fd, vh, 0, vh.length, vho)
 const V = {}
 for (let i = 0; i < nv; i++) { const o = i * 144
   const n = vh.toString('latin1', o + 16, o + 48).replace(/\0.*/, '')
-  if (['Lat','Lon','Speed','Lap','LapDistPct','OnPitRoad'].includes(n)) V[n] = { t: vh.readInt32LE(o), o: vh.readInt32LE(o + 4) } }
+  if (['Lat','Lon','Speed','Lap','LapDistPct','OnPitRoad','PlayerTrackSurface'].includes(n)) V[n] = { t: vh.readInt32LE(o), o: vh.readInt32LE(o + 4) } }
 const rd = (b, v) => v.t === 5 ? b.readDoubleLE(v.o) : v.t === 4 ? b.readFloatLE(v.o) : v.t === 1 ? b.readUInt8(v.o) : b.readInt32LE(v.o)
 const nS = Math.floor((st.size - bo) / bl), buf = Buffer.alloc(bl), by = {}
 for (let s = 0; s < nS; s += 2) { fs.readSync(fd, buf, 0, bl, bo + s * bl)
   if (rd(buf, V.Speed) < 15) continue
   if (V.OnPitRoad && rd(buf, V.OnPitRoad)) continue
+  // The pit lanes (1 = stall, 2 = approach and exit) run beside the circuit, not on it
+  if (V.PlayerTrackSurface) { const s = rd(buf, V.PlayerTrackSurface); if (s === 1 || s === 2) continue }
   ;(by[rd(buf, V.Lap)] ||= []).push({ lat: rd(buf, V.Lat), lon: rd(buf, V.Lon), pct: rd(buf, V.LapDistPct) }) }
 fs.closeSync(fd)
 const laps = Object.entries(by).filter(([, p]) => p.length > 400 &&
