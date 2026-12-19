@@ -4,9 +4,9 @@ import { useSessionStore, parseLapKey, getLapColor } from '@/store/session'
 import { useT } from '@/lib/i18n'
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type SetupTree = Record<string, any>
+export type SetupTree = Record<string, any>
 
-function parseCarSetup(yaml: string): SetupTree {
+export function parseCarSetup(yaml: string): SetupTree {
   const lines = yaml.split('\n')
   const startIdx = lines.findIndex(l => l.startsWith('CarSetup:'))
   if (startIdx < 0) return {}
@@ -33,12 +33,12 @@ function parseCarSetup(yaml: string): SetupTree {
   return root
 }
 
-function fmtKey(key: string): string {
+export function fmtKey(key: string): string {
   const k = key.startsWith('dc') ? key.slice(2) : key
   return k.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').replace(/([a-z\d])([A-Z])/g, '$1 $2').replace(/^[a-z]/, c => c.toUpperCase())
 }
 
-function getVal(setup: SetupTree, path: string[]): string {
+export function getVal(setup: SetupTree, path: string[]): string {
   let cur: string | SetupTree = setup
   for (const p of path) {
     if (typeof cur !== 'object') return '—'
@@ -47,11 +47,11 @@ function getVal(setup: SetupTree, path: string[]): string {
   return typeof cur === 'string' ? cur : '—'
 }
 
-type Param = { path: string[]; name: string }
+export type Param = { path: string[]; name: string }
 type Subsection = { name: string; params: Param[] }
 type Section = { name: string; subsections: Subsection[] }
 
-function buildSections(setup: SetupTree): Section[] {
+export function buildSections(setup: SetupTree): Section[] {
   const sections: Section[] = []
   for (const [secKey, secVal] of Object.entries(setup)) {
     if (secKey === 'UpdateCount' || typeof secVal === 'string') continue
@@ -77,13 +77,9 @@ function buildSections(setup: SetupTree): Section[] {
 
 type Col = { key: string; sessionId: string; lapNumber: number; colorIndex: number; setup: SetupTree }
 
-export default function SetupView() {
-  const t = useT()
-  const { sessions, selectedLapKeys } = useSessionStore()
+/** The session info of some sessions, as iRacing wrote it */
+export function useSessionYaml(sessionIds: string[]) {
   const [yamlCache, setYamlCache] = useState<Record<string, string>>({})
-  const [onlyDiff, setOnlyDiff] = useState(false)
-
-  const sessionIds = [...new Set(selectedLapKeys.map(k => parseLapKey(k).sessionId))]
 
   useEffect(() => {
     const missing = sessionIds.filter(id => !yamlCache[id])
@@ -92,7 +88,16 @@ export default function SetupView() {
         .then(yaml => setYamlCache(p => ({ ...p, [id]: yaml })))
         .catch(() => {})
     }
-  }, [selectedLapKeys.join(',')])
+  }, [sessionIds.join(',')])
+  return yamlCache
+}
+
+export default function SetupView() {
+  const t = useT()
+  const { sessions, selectedLapKeys } = useSessionStore()
+  const [onlyDiff, setOnlyDiff] = useState(false)
+  const sessionIds = [...new Set(selectedLapKeys.map(k => parseLapKey(k).sessionId))]
+  const yamlCache = useSessionYaml(sessionIds)
 
   if (!selectedLapKeys.length) {
     return <div className="flex-1 flex items-center justify-center"><p className="text-sm text-muted-foreground">{t('selectLapsCompare')}</p></div>

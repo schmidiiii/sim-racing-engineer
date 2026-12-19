@@ -36,6 +36,9 @@ Windows only. Just install and run — no Python, no Node, no setup required. Th
 
 ## Features
 
+### Four layouts
+Picked in the menu and remembered. **Pit wall 3D** is the one the app opens with: a timing screen with the 3D replay always in view and function keys for everything else. **Pit wall** is the same screen without the replay, **Stage** puts the replay behind the whole window, and **Classic** is the app as it was before, with laps on the left and charts in the middle. The app starts dark; the light theme is one click away.
+
 ### 3D replay
 Watch the lap back on the circuit. Chase, hood, front and TV cameras. The car sits on the road, leans with the banking, and its wheels turn at their own measured speeds — a locked wheel actually stops.
 
@@ -44,11 +47,11 @@ The driving line can be coloured three ways: one colour per lap, by throttle and
 Alongside it: tyre temperatures and tread per corner, ABS and wheelspin lamps, live weather and track conditions from the session, sun position taken from the session clock — and moonlight after dark.
 
 ### Real track geometry
-Thirteen circuits are drawn from stored geometry rather than from your driving line, so the road is where the road is and you can see a car take a kerb or run wide.
+39 layouts at 27 circuits are drawn from stored geometry rather than from your driving line, so the road is where the road is and you can see a car take a kerb or run wide.
 
-Road Atlanta · Road America · Spa-Francorchamps (GP and Endurance) · Hockenheimring · Silverstone Arena GP · Red Bull Ring · Watkins Glen Classic · Imola · Okayama · Winton · Summit Point · Nordschleife VLN
+Barcelona · Charlotte (Oval and two Rovals) · Hockenheimring (Grand Prix and National A) · Imola · Laguna Seca · Lanier · Le Mans · Lime Rock Park (Classic and Grand Prix) · Miami · Monza · Mount Panorama · Nordschleife VLN · Nürburgring Grand Prix · Okayama (Full and Short) · Oulton Park (International and Fosters) · Portland · Red Bull Ring (Grand Prix and North) · Road America (Full and Short West) · Road Atlanta · Silverstone Arena GP · Spa-Francorchamps (Grand Prix and Endurance) · Summit Point · Suzuka (Grand Prix and East) · Thompson · Virginia North · Watkins Glen (Classic and Cup) · Winton
 
-Everywhere else the road is still built around the driving line, which works but always shows the car in the middle of it.
+Everywhere else the road is worked out from the laps that are loaded.
 
 ### Lap table and fuel plan
 One row per lap: sector splits at iRacing's real sector lines, fuel burned and left, tyre temperature, pressure and tread per corner, the share of the lap at full throttle, on the brakes, on neither and on both, steering corrections, off-track excursions, track and air temperature. Columns are grouped and can be switched off; the whole table exports to CSV.
@@ -66,7 +69,7 @@ Thresholds were measured against real telemetry rather than guessed: wheel slip 
 Lateral against longitudinal acceleration, one cloud per lap. A cross means braking, turning and accelerating happen one after another; a filled round cloud means they overlap. A toggle splits it into the nine regions and gives the share of the lap spent in each.
 
 ### Track map
-Circuit map generated from GPS. The cursor follows the chart crosshair, so you always know where on track you are. Coloured by throttle, brake or gear.
+Circuit map generated from GPS. The cursor follows the chart crosshair, so you always know where on track you are. Coloured by lap, delta, speed, throttle, brake or gear. The wheel zooms in; the map then stays centred on the car, or wherever you drag it once the lock is off.
 
 ### Consistency
 Shown in the sidebar when two or more laps are selected: a percentage from the spread of lap times, with the best lap and the ideal lap built from your best sectors.
@@ -134,10 +137,16 @@ Recommended models: `llama3.1`, `mistral`, `qwen2.5`
 
 The stored circuits are built by the scripts in [`scripts/`](scripts/) from OpenStreetMap ways, the [TUM racetrack database](https://github.com/TUMFTM/racetrack-database) and iRacing's own published track maps, fitted to a real driven lap and checked against it. Each file records which of the three it came from. The check is whether the car stays inside the width stored for that spot, not how close the driven line is to the middle — a racing line is supposed to leave the middle.
 
+Where the road runs to the left and right of the driven line is measured from the laps themselves by [`scripts/build-road.mjs`](scripts/build-road.mjs): iRacing records when a tyre touches a kerb, the paint or the grass, and those moments fix the edges. A circuit that is not stored is measured the same way in the app, from the laps that are loaded.
+
+Corner numbers and names are iRacing's own. [`scripts/build-corners.mjs`](scripts/build-corners.mjs) lays iRacing's published map of each layout over the driven line and places every number at its bend; a few names the maps leave out or misplace are set by hand in the script. On a circuit that is not in `src/data/corners.json`, the corners are found in the laps and counted through, and the Corner Speed tab says so.
+
 iRacing's own track files are encrypted and are not used.
 
 ### Car models
 
+The replay picks a car by its iRacing class. The models in `public/carmodels/classes` were made for this app in Blender, one script per class in [`scripts/cars/`](scripts/cars/); they show the type of car, not a particular make, except that the front-engined GT3 takes after the AMG GT3. Formula 1 cars and the MX-5 use the two models below.
+
 The formula car in the replay is based on [“Aston Martin Aramco AMR25”](https://sketchfab.com/3d-models/aston-martin-aramco-amr25-72ff2e7d2a56468d946f81fdffacc0b8) by [Abu Saif](https://sketchfab.com/abuhossain844), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). It was stripped of its livery, decals and cockpit and compressed with [`scripts/prepare-car-model.mjs`](scripts/prepare-car-model.mjs); the viewer paints it in the lap colour.
 
-The Mazda MX-5, which also stands in for the BMW M2, is based on [“Mazda MX5 Race Car”](https://sketchfab.com/3d-models/mazda-mx5-race-car-0274225dde57412289e22a2f0febd847) by [Peter Stephan](https://sketchfab.com/Peter.Stephan), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its livery and sponsors were removed, the bodywork split into paint and trim and the model compressed with [`scripts/prepare-mx5-model.mjs`](scripts/prepare-mx5-model.mjs).
+The Mazda MX-5 is based on [“Mazda MX5 Race Car”](https://sketchfab.com/3d-models/mazda-mx5-race-car-0274225dde57412289e22a2f0febd847) by [Peter Stephan](https://sketchfab.com/Peter.Stephan), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its livery and sponsors were removed, the bodywork split into paint and trim and the model compressed with [`scripts/prepare-mx5-model.mjs`](scripts/prepare-mx5-model.mjs).

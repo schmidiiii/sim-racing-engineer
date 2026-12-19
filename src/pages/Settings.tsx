@@ -1,15 +1,79 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState, useEffect, useRef, type ReactNode } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { useAiStore, ProviderConfig, ProviderType } from '@/store/ai'
 import { useSessionStore } from '@/store/session'
+import { useLayoutStore } from '@/store/layout'
 import { useT } from '@/lib/i18n'
 import AccentPicker from '@/components/AccentPicker'
 import { applyAccent, loadAccent, saveAccent } from '@/lib/accent'
 
 const PROVIDERS: ProviderType[] = ['Ollama', 'OpenAI', 'Gemini']
 
+const CARD = 'bg-card rounded-xl border border-border shadow-sm'
+/** The classes of each part: the classic cards, and the look of the stage and
+ *  pit wall, which lives in layouts.css */
+const CLASSIC = {
+  input: 'w-full bg-input text-foreground text-sm rounded-lg px-3 py-2.5 border border-border focus:outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground transition-colors',
+  label: 'text-xs font-medium text-muted-foreground block mb-1.5',
+  note: 'ml-2 text-[10px] text-muted-foreground font-normal',
+  bad: 'ml-2 text-[10px] text-destructive font-normal',
+  main: 'text-xs font-semibold px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground transition-colors disabled:opacity-50',
+  plain: 'border border-border bg-secondary hover:bg-secondary/70 text-foreground text-xs font-semibold px-4 py-2 rounded-lg transition-colors',
+  icon: 'shrink-0 text-xs px-3 py-2 rounded-lg border border-border bg-secondary hover:bg-secondary/70 text-foreground transition-colors disabled:opacity-40',
+  ok: 'text-xs font-medium text-green-600',
+  failed: 'text-xs font-medium text-destructive',
+}
+const LAYOUT: typeof CLASSIC = {
+  input: 'x-in', label: 'x-label', note: 'x-note', bad: 'x-note is-bad',
+  main: 'x-btn', plain: 'x-btn', icon: 'x-btn is-icon', ok: 'x-state', failed: 'x-state is-bad',
+}
+
+/** What it is on the left, what to set on the right */
+function Row({ title, hint, children }: { title: string; hint: string; children: ReactNode }) {
+  return (
+    <section className="x-set">
+      <div><h3>{title}</h3><p>{hint}</p></div>
+      <div className="min-w-0">{children}</div>
+    </section>
+  )
+}
+
+/** One of a few, side by side */
+function Choice<T extends string>({ options, value, pick, label }: { options: [T, string][]; value: T; pick: (v: T) => void; label: string }) {
+  return (
+    <div className="x-choice" role="group" aria-label={label}>
+      {options.map(([v, name]) => <button key={v} aria-pressed={v === value} onClick={() => pick(v)}>{name}</button>)}
+    </div>
+  )
+}
+
+function Guide({ steps, classic }: { steps: [string, string][]; classic: boolean }) {
+  const t = useT()
+  if (!classic) return (
+    <ol className="x-guide" aria-label={t('setupGuide')}>
+      {steps.map(([label, desc], i) => <li key={i}><i className="x-num">{i + 1}</i><b className="x-num">{label}</b><span>{desc}</span></li>)}
+    </ol>
+  )
+  return (
+    <div className="rounded-lg border border-border bg-secondary/30 px-4 py-3 space-y-1.5">
+      <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest">{t('setupGuide')}</p>
+      {steps.map(([label, desc], i) => (
+        <div key={i} className="flex items-start gap-2.5">
+          <span className="shrink-0 w-4 h-4 rounded-full bg-primary/20 text-primary text-[9px] font-bold flex items-center justify-center mt-px">{i + 1}</span>
+          <span className="text-xs text-muted-foreground">
+            <span className="font-mono text-foreground/70 text-[10px] bg-secondary px-1 rounded mr-1">{label}</span>
+            {desc}
+          </span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export default function Settings() {
   const t = useT()
+  const classic = useLayoutStore(st => st.layout === 'classic')
+  const c = classic ? CLASSIC : LAYOUT
   const { provider, setProvider } = useAiStore()
   const { units, setUnits } = useSessionStore()
   const [activeTab, setActiveTab] = useState<ProviderType>(provider.type)
@@ -125,14 +189,195 @@ export default function Settings() {
     }
   }
 
-  const inputCls = "w-full bg-input text-foreground text-sm rounded-lg px-3 py-2.5 border border-border focus:outline-none focus:ring-1 focus:ring-ring placeholder:text-muted-foreground transition-colors"
-  const labelCls = "text-xs font-medium text-muted-foreground block mb-1.5"
+
+  const pickTab = (tab: ProviderType) => {
+    setActiveTab(tab)
+    setModelsStatus('idle')
+    setGeminiModelsStatus('idle')
+  }
+  const changeAccent = (hex: string) => { setAccent(hex); saveAccent(hex); applyAccent(hex) }
+
+  const form = (
+    <>
+      {activeTab === 'Ollama' && (
+        <>
+          <Guide classic={classic} steps={[
+              ['ollama.com', 'Download & install Ollama'],
+              ['Terminal', 'ollama serve'],
+              ['Terminal', 'ollama pull llama3'],
+              ['↻', 'Click the refresh button to detect models'],
+          ]} />
+
+          <div>
+            <label className={c.label}>{t('baseUrl')}</label>
+            <div className="flex gap-2">
+              <input type="text" className={c.input} placeholder="http://localhost:11434"
+                value={draft.type === 'Ollama' ? (draft.base_url ?? '') : 'http://localhost:11434'}
+                onChange={e => setDraft({ type: 'Ollama' as const, base_url: e.target.value, model: draft.model })} />
+              <button
+                onClick={() => fetchOllamaModels(ollamaUrl)}
+                className={c.icon}
+              >
+                {modelsStatus === 'loading' ? '…' : '↻'}
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className={c.label}>
+              {t('model')}
+              {modelsStatus === 'ok' && <span className={c.note}>{ollamaModels.length} {t('available')}</span>}
+              {modelsStatus === 'error' && <span className={c.note}>{t('ollamaNotReachable')}</span>}
+            </label>
+            {ollamaModels.length > 0 ? (
+              <select
+                className={c.input}
+                value={draft.model}
+                onChange={e => setDraft({ ...draft, type: 'Ollama' as const, model: e.target.value })}
+              >
+                {ollamaModels.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+            ) : (
+              <input type="text" className={c.input}
+                placeholder={modelsStatus === 'loading' ? t('loadingModel') : 'llama3'}
+                value={draft.model}
+                onChange={e => setDraft({ ...draft, type: 'Ollama' as const, model: e.target.value })} />
+            )}
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handleLoadModel}
+              disabled={loadStatus === 'loading'}
+              className={c.main}
+            >
+              {loadStatus === 'loading' ? t('loadingModel') : t('loadModel')}
+            </button>
+            {loadStatus === 'ready' && <span className={c.ok}>{t('modelReady')}</span>}
+            {loadStatus === 'error' && <span className={c.failed}>{t('failedToLoad')}</span>}
+          </div>
+        </>
+      )}
+
+      {activeTab === 'OpenAI' && (
+        <>
+          <Guide classic={classic} steps={[
+              ['platform.openai.com/api-keys', 'Open in browser'],
+              ['+ Create', 'Create a new API key'],
+              ['API Key', 'Paste key in the field below'],
+              [t('save'), 'Save & start chatting'],
+          ]} />
+
+          <div>
+            <label className={c.label}>{t('apiKey')}</label>
+            <input type="password" className={c.input} placeholder="sk-..."
+              value={draft.type === 'OpenAI' ? (draft.api_key ?? '') : ''}
+              onChange={e => setDraft({ type: 'OpenAI', api_key: e.target.value, model: draft.type === 'OpenAI' ? draft.model : 'gpt-4o-mini' })} />
+          </div>
+          <div>
+            <label className={c.label}>{t('model')}</label>
+            <input type="text" className={c.input} placeholder="gpt-4o-mini"
+              value={draft.type === 'OpenAI' ? draft.model : ''}
+              onChange={e => setDraft({ ...draft, type: 'OpenAI' as const, model: e.target.value })} />
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handleLoadModel}
+              disabled={loadStatus === 'loading'}
+              className={c.main}
+            >
+              {t('loadModel')}
+            </button>
+            {loadStatus === 'ready' && activeTab === 'OpenAI' && <span className={c.ok}>{t('modelReady')}</span>}
+          </div>
+        </>
+      )}
+
+      {activeTab === 'Gemini' && (
+        <>
+          <Guide classic={classic} steps={[
+              ['aistudio.google.com', 'Open in browser'],
+              ['Get API key', 'Create a free API key'],
+              ['API Key', 'Paste key below & click ↻'],
+              [t('save'), 'Choose a model & save'],
+          ]} />
+
+          <div>
+            <label className={c.label}>{t('apiKey')}</label>
+            <div className="flex gap-2">
+              <input type="password" className={c.input} placeholder="AIza..."
+                value={draft.type === 'Gemini' ? (draft.api_key ?? '') : ''}
+                onChange={e => setDraft({ type: 'Gemini', api_key: e.target.value, model: draft.type === 'Gemini' ? draft.model : 'gemini-2.5-flash' })} />
+              <button
+                onClick={() => fetchGeminiModels(draft.type === 'Gemini' ? (draft.api_key ?? '') : '')}
+                disabled={geminiModelsStatus === 'loading' || !(draft.type === 'Gemini' && draft.api_key)}
+                className={c.icon}
+                title={t('loadModels')}
+              >
+                {geminiModelsStatus === 'loading' ? '…' : '↻'}
+              </button>
+            </div>
+          </div>
+          <div>
+            <label className={c.label}>
+              {t('model')}
+              {geminiModelsStatus === 'ok' && <span className={c.note}>{geminiModels.length} {t('available')}</span>}
+              {geminiModelsStatus === 'error' && <span className={c.bad}>{t('failedToLoad')}</span>}
+            </label>
+            {geminiModels.length > 0 ? (
+              <select
+                className={c.input}
+                value={draft.type === 'Gemini' ? draft.model : ''}
+                onChange={e => setDraft({ ...draft, type: 'Gemini' as const, model: e.target.value })}
+              >
+                {geminiModels.map(m => <option key={m} value={m}>{m}</option>)}
+              </select>
+            ) : (
+              <input type="text" className={c.input} placeholder="gemini-2.5-flash"
+                value={draft.type === 'Gemini' ? draft.model : ''}
+                onChange={e => setDraft({ ...draft, type: 'Gemini' as const, model: e.target.value })} />
+            )}
+          </div>
+          <div className="flex items-center gap-3">
+            <button
+              onClick={handleLoadModel}
+              disabled={loadStatus === 'loading'}
+              className={c.main}
+            >
+              {t('loadModel')}
+            </button>
+            {loadStatus === 'ready' && activeTab === 'Gemini' && <span className={c.ok}>{t('modelReady')}</span>}
+          </div>
+        </>
+      )}
+    </>
+  )
+
+  if (!classic) return (
+    <>
+      <Row title={t('units')} hint={units === 'imperial' ? t('unitsImperialHint') : t('unitsMetricHint')}>
+        <Choice label={t('units')} value={units} pick={setUnits} options={[['metric', t('unitsMetric')], ['imperial', t('unitsImperial')]]} />
+      </Row>
+      <Row title={t('accentColor')} hint={t('accentColorHint')}>
+        <AccentPicker value={accent} onChange={changeAccent} />
+      </Row>
+      <Row title={t('aiCoach')} hint={t('configureProvider')}>
+        <div className="x-form">
+          <Choice label={t('aiCoach')} value={activeTab} pick={pickTab} options={PROVIDERS.map(p => [p, p])} />
+          {form}
+        </div>
+      </Row>
+      <footer className="x-set-foot">
+        <span className="truncate">{t('activeModel')}: <b>{provider.type} · {provider.model}</b></span>
+        <button className="x-btn is-main" onClick={handleSave}>{saved ? t('saved') : t('save')}</button>
+      </footer>
+    </>
+  )
 
   return (
     <div className="p-6 space-y-4">
 
       {/* Units — applies to every value on screen; telemetry stays SI underneath */}
-      <div className="bg-card rounded-xl border border-border shadow-sm px-4 py-3 flex items-center justify-between gap-4">
+      <div className={`${CARD} px-4 py-3 flex items-center justify-between gap-4`}>
         <div className="min-w-0">
           <p className="text-xs font-semibold text-foreground">{t('units')}</p>
           <p className="text-[11px] text-muted-foreground mt-0.5">
@@ -158,25 +403,21 @@ export default function Settings() {
 
       {/* Accent colour — writes straight through to the CSS variables, so the
           whole app changes under the dialog while it is being picked */}
-      <div className="bg-card rounded-xl border border-border shadow-sm px-4 py-3">
+      <div className={`${CARD} px-4 py-3`}>
         <p className="text-xs font-semibold text-foreground">{t('accentColor')}</p>
         <p className="text-[11px] text-muted-foreground mt-0.5 mb-3">{t('accentColorHint')}</p>
-        <AccentPicker value={accent} onChange={hex => { setAccent(hex); saveAccent(hex); applyAccent(hex) }} />
+        <AccentPicker value={accent} onChange={changeAccent} />
       </div>
 
       <p className="text-xs text-muted-foreground">{t('configureProvider')}</p>
 
-      <div className="bg-card rounded-xl border border-border shadow-sm overflow-hidden">
+      <div className={`${CARD} overflow-hidden`}>
         {/* Provider tabs */}
         <div className="flex items-end gap-0.5 px-4 pt-3 border-b border-border">
           {PROVIDERS.map(tab => (
             <button
               key={tab}
-              onClick={() => {
-                setActiveTab(tab)
-                setModelsStatus('idle')
-                setGeminiModelsStatus('idle')
-              }}
+              onClick={() => pickTab(tab)}
               className={`px-4 py-2 text-xs font-semibold border-b-2 -mb-px transition-colors ${
                 activeTab === tab
                   ? 'border-primary text-primary'
@@ -188,202 +429,18 @@ export default function Settings() {
           ))}
         </div>
 
-        <div className="p-5 space-y-4">
-          {activeTab === 'Ollama' && (
-            <>
-              <div className="rounded-lg border border-border bg-secondary/30 px-4 py-3 space-y-1.5">
-                <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest">{t('setupGuide')}</p>
-                {[
-                  ['1', 'ollama.com', 'Download & install Ollama'],
-                  ['2', 'Terminal', 'ollama serve'],
-                  ['3', 'Terminal', 'ollama pull llama3'],
-                  ['4', '↻', 'Click the refresh button to detect models'],
-                ].map(([step, label, desc]) => (
-                  <div key={step} className="flex items-start gap-2.5">
-                    <span className="shrink-0 w-4 h-4 rounded-full bg-primary/20 text-primary text-[9px] font-bold flex items-center justify-center mt-px">{step}</span>
-                    <span className="text-xs text-muted-foreground">
-                      <span className="font-mono text-foreground/70 text-[10px] bg-secondary px-1 rounded mr-1">{label}</span>
-                      {desc}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div>
-                <label className={labelCls}>{t('baseUrl')}</label>
-                <div className="flex gap-2">
-                  <input type="text" className={inputCls} placeholder="http://localhost:11434"
-                    value={draft.type === 'Ollama' ? (draft.base_url ?? '') : 'http://localhost:11434'}
-                    onChange={e => setDraft({ type: 'Ollama' as const, base_url: e.target.value, model: draft.model })} />
-                  <button
-                    onClick={() => fetchOllamaModels(ollamaUrl)}
-                    className="shrink-0 text-xs px-3 py-2 rounded-lg border border-border bg-secondary hover:bg-secondary/70 text-foreground transition-colors"
-                  >
-                    {modelsStatus === 'loading' ? '…' : '↻'}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <label className={labelCls}>
-                  {t('model')}
-                  {modelsStatus === 'ok' && <span className="ml-2 text-[10px] text-muted-foreground font-normal">{ollamaModels.length} {t('available')}</span>}
-                  {modelsStatus === 'error' && <span className="ml-2 text-[10px] text-muted-foreground font-normal">{t('ollamaNotReachable')}</span>}
-                </label>
-                {ollamaModels.length > 0 ? (
-                  <select
-                    className={inputCls}
-                    value={draft.model}
-                    onChange={e => setDraft({ ...draft, type: 'Ollama' as const, model: e.target.value })}
-                  >
-                    {ollamaModels.map(m => <option key={m} value={m}>{m}</option>)}
-                  </select>
-                ) : (
-                  <input type="text" className={inputCls}
-                    placeholder={modelsStatus === 'loading' ? t('loadingModel') : 'llama3'}
-                    value={draft.model}
-                    onChange={e => setDraft({ ...draft, type: 'Ollama' as const, model: e.target.value })} />
-                )}
-              </div>
-
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={handleLoadModel}
-                  disabled={loadStatus === 'loading'}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground transition-colors disabled:opacity-50"
-                >
-                  {loadStatus === 'loading' ? t('loadingModel') : t('loadModel')}
-                </button>
-                {loadStatus === 'ready' && <span className="text-xs font-medium text-green-600">{t('modelReady')}</span>}
-                {loadStatus === 'error' && <span className="text-xs font-medium text-destructive">{t('failedToLoad')}</span>}
-              </div>
-            </>
-          )}
-
-          {activeTab === 'OpenAI' && (
-            <>
-              <div className="rounded-lg border border-border bg-secondary/30 px-4 py-3 space-y-1.5">
-                <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest">{t('setupGuide')}</p>
-                {[
-                  ['1', 'platform.openai.com/api-keys', 'Open in browser'],
-                  ['2', '+ Create', 'Create a new API key'],
-                  ['3', 'API Key', 'Paste key in the field below'],
-                  ['4', t('save'), 'Save & start chatting'],
-                ].map(([step, label, desc]) => (
-                  <div key={step} className="flex items-start gap-2.5">
-                    <span className="shrink-0 w-4 h-4 rounded-full bg-primary/20 text-primary text-[9px] font-bold flex items-center justify-center mt-px">{step}</span>
-                    <span className="text-xs text-muted-foreground">
-                      <span className="font-mono text-foreground/70 text-[10px] bg-secondary px-1 rounded mr-1">{label}</span>
-                      {desc}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div>
-                <label className={labelCls}>{t('apiKey')}</label>
-                <input type="password" className={inputCls} placeholder="sk-..."
-                  value={draft.type === 'OpenAI' ? (draft.api_key ?? '') : ''}
-                  onChange={e => setDraft({ type: 'OpenAI', api_key: e.target.value, model: draft.type === 'OpenAI' ? draft.model : 'gpt-4o-mini' })} />
-              </div>
-              <div>
-                <label className={labelCls}>{t('model')}</label>
-                <input type="text" className={inputCls} placeholder="gpt-4o-mini"
-                  value={draft.type === 'OpenAI' ? draft.model : ''}
-                  onChange={e => setDraft({ ...draft, type: 'OpenAI' as const, model: e.target.value })} />
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={handleLoadModel}
-                  disabled={loadStatus === 'loading'}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground transition-colors disabled:opacity-50"
-                >
-                  {t('loadModel')}
-                </button>
-                {loadStatus === 'ready' && activeTab === 'OpenAI' && <span className="text-xs font-medium text-green-600">{t('modelReady')}</span>}
-              </div>
-            </>
-          )}
-
-          {activeTab === 'Gemini' && (
-            <>
-              <div className="rounded-lg border border-border bg-secondary/30 px-4 py-3 space-y-1.5">
-                <p className="text-[10px] font-semibold text-muted-foreground uppercase tracking-widest">{t('setupGuide')}</p>
-                {[
-                  ['1', 'aistudio.google.com', 'Open in browser'],
-                  ['2', 'Get API key', 'Create a free API key'],
-                  ['3', 'API Key', 'Paste key below & click ↻'],
-                  ['4', t('save'), 'Choose a model & save'],
-                ].map(([step, label, desc]) => (
-                  <div key={step} className="flex items-start gap-2.5">
-                    <span className="shrink-0 w-4 h-4 rounded-full bg-primary/20 text-primary text-[9px] font-bold flex items-center justify-center mt-px">{step}</span>
-                    <span className="text-xs text-muted-foreground">
-                      <span className="font-mono text-foreground/70 text-[10px] bg-secondary px-1 rounded mr-1">{label}</span>
-                      {desc}
-                    </span>
-                  </div>
-                ))}
-              </div>
-
-              <div>
-                <label className={labelCls}>{t('apiKey')}</label>
-                <div className="flex gap-2">
-                  <input type="password" className={inputCls} placeholder="AIza..."
-                    value={draft.type === 'Gemini' ? (draft.api_key ?? '') : ''}
-                    onChange={e => setDraft({ type: 'Gemini', api_key: e.target.value, model: draft.type === 'Gemini' ? draft.model : 'gemini-2.5-flash' })} />
-                  <button
-                    onClick={() => fetchGeminiModels(draft.type === 'Gemini' ? (draft.api_key ?? '') : '')}
-                    disabled={geminiModelsStatus === 'loading' || !(draft.type === 'Gemini' && draft.api_key)}
-                    className="shrink-0 text-xs px-3 py-2 rounded-lg border border-border bg-secondary hover:bg-secondary/70 text-foreground transition-colors disabled:opacity-40"
-                    title={t('loadModels')}
-                  >
-                    {geminiModelsStatus === 'loading' ? '…' : '↻'}
-                  </button>
-                </div>
-              </div>
-              <div>
-                <label className={labelCls}>
-                  {t('model')}
-                  {geminiModelsStatus === 'ok' && <span className="ml-2 text-[10px] text-muted-foreground font-normal">{geminiModels.length} {t('available')}</span>}
-                  {geminiModelsStatus === 'error' && <span className="ml-2 text-[10px] text-destructive font-normal">Fehler beim Laden</span>}
-                </label>
-                {geminiModels.length > 0 ? (
-                  <select
-                    className={inputCls}
-                    value={draft.type === 'Gemini' ? draft.model : ''}
-                    onChange={e => setDraft({ ...draft, type: 'Gemini' as const, model: e.target.value })}
-                  >
-                    {geminiModels.map(m => <option key={m} value={m}>{m}</option>)}
-                  </select>
-                ) : (
-                  <input type="text" className={inputCls} placeholder="gemini-2.5-flash"
-                    value={draft.type === 'Gemini' ? draft.model : ''}
-                    onChange={e => setDraft({ ...draft, type: 'Gemini' as const, model: e.target.value })} />
-                )}
-              </div>
-              <div className="flex items-center gap-3">
-                <button
-                  onClick={handleLoadModel}
-                  disabled={loadStatus === 'loading'}
-                  className="text-xs font-semibold px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground transition-colors disabled:opacity-50"
-                >
-                  {t('loadModel')}
-                </button>
-                {loadStatus === 'ready' && activeTab === 'Gemini' && <span className="text-xs font-medium text-green-600">{t('modelReady')}</span>}
-              </div>
-            </>
-          )}
-        </div>
+        <div className="p-5 space-y-4">{form}</div>
 
         <div className="px-5 py-4 border-t border-border bg-secondary/20 flex items-center gap-3">
           <button
             onClick={handleSave}
-            className="border border-border bg-secondary hover:bg-secondary/70 text-foreground text-xs font-semibold px-4 py-2 rounded-lg transition-colors"
+            className={c.plain}
           >
             {t('save')}
           </button>
           {saved && <span className="text-xs text-emerald-600 font-medium">{t('saved')}</span>}
           <span className="ml-auto text-xs text-muted-foreground">
-            Active: {provider.type} · {provider.model}
+            {t('activeModel')}: {provider.type} · {provider.model}
           </span>
         </div>
       </div>

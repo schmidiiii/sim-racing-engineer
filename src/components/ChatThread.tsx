@@ -7,7 +7,8 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useT } from '@/lib/i18n'
 
-export default function ChatThread() {
+/** `bare` leaves out the line with track and car, where they stand elsewhere */
+export default function ChatThread({ bare = false }: { bare?: boolean } = {}) {
   const t = useT()
   const { sessions, activeSessionId, activeTabLabel } = useSessionStore()
   const session = sessions.find(s => s.id === activeSessionId) ?? sessions[0]
@@ -117,7 +118,7 @@ export default function ChatThread() {
   return (
     <>
       {/* Session indicator */}
-      {session && (
+      {session && !bare && (
         <div className="shrink-0 pb-2 mb-1 border-b border-border">
           <p className="text-[10px] font-medium text-muted-foreground truncate leading-snug">{session.track}</p>
           <p className="text-[10px] text-muted-foreground/60 truncate">{session.car} · {session.date.slice(0, 10)}</p>

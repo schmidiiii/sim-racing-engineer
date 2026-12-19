@@ -2,24 +2,34 @@ import { useState, useEffect } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import Viewer from '@/pages/Viewer'
 import Settings from '@/pages/Settings'
+import Dialog from '@/layouts/Dialog'
 import UpdateBanner from '@/components/UpdateBanner'
 import TitleBar from '@/components/TitleBar'
 import Logo from '@/components/Logo'
 import { useAiStore, LANGUAGES, type Language } from '@/store/ai'
 import { useT } from '@/lib/i18n'
 import { applyAccent, loadAccent } from '@/lib/accent'
+import { useSessionLoading } from '@/hooks/useSessionLoading'
+import { useLayoutStore } from '@/store/layout'
+import LapMapOverlay from '@/components/LapMapOverlay'
+import Stage, { StageHeader } from '@/layouts/Stage'
+import Pitwall, { PitwallHeader } from '@/layouts/Pitwall'
+import PitwallReplay from '@/layouts/PitwallReplay'
+import { LayoutSelect, type Chrome } from '@/layouts/parts'
+import '@/layouts/layouts.css'
 
 export default function App() {
   const t = useT()
   const { language, setLanguage } = useAiStore()
-  // Windows decides the very first start and nothing after it. A machine in dark
-  // mode should not open a white window, but once a theme has been picked here
-  // it is the one that comes back — including when the system is switched later.
-  const [dark, setDark] = useState(() => {
-    const saved = localStorage.getItem('srDark')
-    if (saved !== null) return saved === 'true'
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false
-  })
+  // Dark until someone picks the light theme here; that choice comes back
+  const [appDark, setAppDark] = useState(() => localStorage.getItem('srDark') !== 'false')
+  useSessionLoading()
+  const layout = useLayoutStore(s => s.layout)
+  // The pit wall is a dark screen by nature and keeps a theme of its own
+  const [pitDark, setPitDark] = useState(() => localStorage.getItem('srDarkPitwall') !== 'false')
+  const pitwall = layout === 'pitwall' || layout === 'pitwall3d'
+  const dark = pitwall ? pitDark : appDark
+  const setDark = pitwall ? setPitDark : setAppDark
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [feedbackOpen, setFeedbackOpen] = useState(false)
   const [version, setVersion] = useState('')
@@ -32,11 +42,12 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark)
-    localStorage.setItem('srDark', String(dark))
+    localStorage.setItem('srDark', String(appDark))
+    localStorage.setItem('srDarkPitwall', String(pitDark))
     // The accent sits at a different lightness on a dark background, so it is
     // worked out again from the same picked colour
     applyAccent(loadAccent())
-  }, [dark])
+  }, [dark, appDark, pitDark])
 
   useEffect(() => {
     if (!settingsOpen && !feedbackOpen) return
@@ -55,10 +66,19 @@ export default function App() {
     return () => window.removeEventListener('open-settings', handler)
   }, [])
 
+  const chrome: Chrome = {
+    dark,
+    toggleDark: () => setDark(d => !d),
+    openSettings: () => setSettingsOpen(true),
+    openFeedback: () => setFeedbackOpen(true),
+  }
+
   return (
-    <div className="flex flex-col h-screen bg-background text-foreground overflow-hidden">
-      <TitleBar />
-      <header className="shrink-0 border-b border-border bg-card">
+    <div className={`flex flex-col h-screen bg-background text-foreground overflow-hidden ${layout === 'classic' ? '' : pitwall ? 'sre-pitwall' : 'sre-stage'}`}>
+      {layout === 'stage' && <StageHeader chrome={chrome} />}
+      {pitwall && <PitwallHeader chrome={chrome} />}
+      {layout === 'classic' && <TitleBar />}
+      {layout === 'classic' && <header className="shrink-0 border-b border-border bg-card">
         <div className="px-5 py-2.5 flex items-center gap-4">
           <div className="flex items-center gap-3">
             <Logo className="h-11 w-11 object-contain" />
@@ -83,6 +103,7 @@ export default function App() {
               </select>
               <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground text-[10px]">▾</span>
             </div>
+            <LayoutSelect className="appearance-none text-xs font-medium bg-transparent border border-border text-muted-foreground hover:text-foreground rounded-lg pl-3 pr-7 py-1.5 focus:outline-none focus:ring-1 focus:ring-ring cursor-pointer hover:bg-secondary/60 transition-colors" />
             <button
               onClick={() => setFeedbackOpen(true)}
               className="text-xs font-semibold px-3 py-1.5 rounded-lg border border-border text-muted-foreground hover:text-foreground transition-colors"
@@ -112,54 +133,24 @@ export default function App() {
             </button>
           </div>
         </div>
-      </header>
+      </header>}
 
-      <main className="flex-1 overflow-hidden">
-        <Viewer />
+      <main className="flex-1 overflow-hidden relative">
+        <div className="absolute inset-0">
+          {layout === 'stage' ? <Stage />
+            : layout === 'pitwall' ? <Pitwall />
+            : layout === 'pitwall3d' ? <PitwallReplay />
+            : <Viewer />}
+          <LapMapOverlay />
+        </div>
       </main>
 
       <UpdateBanner />
 
-      {settingsOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          onClick={e => { if (e.target === e.currentTarget) setSettingsOpen(false) }}
-        >
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" />
-          <div className="relative z-10 bg-card border border-border rounded-2xl shadow-2xl w-full max-w-lg mx-4 max-h-[90vh] overflow-y-auto">
-            <div className="flex items-center justify-between px-6 pt-5 pb-4 border-b border-border">
-              <h2 className="text-sm font-semibold text-foreground">{t('settings')}</h2>
-              <button
-                onClick={() => setSettingsOpen(false)}
-                className="text-muted-foreground hover:text-foreground text-lg leading-none transition-colors"
-                aria-label="Close"
-              >
-                ✕
-              </button>
-            </div>
-            <Settings />
-          </div>
-        </div>
-      )}
+      {settingsOpen && <Dialog title={t('settings')} wide close={() => setSettingsOpen(false)}><Settings /></Dialog>}
 
       {feedbackOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center"
-          onClick={e => { if (e.target === e.currentTarget) setFeedbackOpen(false) }}
-        >
-          <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" />
-          <div className="relative z-10 bg-card border border-border rounded-2xl shadow-2xl w-full max-w-md mx-4">
-            <div className="flex items-center justify-between px-6 pt-5 pb-4 border-b border-border">
-              <h2 className="text-sm font-semibold text-foreground">{t('feedbackTitle')}</h2>
-              <button
-                onClick={() => setFeedbackOpen(false)}
-                className="text-muted-foreground hover:text-foreground text-lg leading-none transition-colors"
-                aria-label="Close"
-              >
-                ✕
-              </button>
-            </div>
-
+        <Dialog title={t('feedbackTitle')} close={() => setFeedbackOpen(false)}>
             <div className="px-6 py-5 space-y-4">
               <p className="text-xs text-muted-foreground leading-relaxed">{t('feedbackIntro')}</p>
 
@@ -194,8 +185,7 @@ export default function App() {
                 {t('joinDiscord')}
               </button>
             </div>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   )

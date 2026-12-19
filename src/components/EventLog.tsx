@@ -16,8 +16,8 @@ interface LapEvent {
   speed: number
 }
 
-type Kind = 'lockup' | 'wheelspin' | 'offTrack' | 'abs' | 'missedShift'
-const KINDS: Kind[] = ['lockup', 'wheelspin', 'offTrack', 'abs', 'missedShift']
+export type EventKind = 'lockup' | 'wheelspin' | 'offTrack' | 'abs' | 'missedShift'
+export const KINDS: EventKind[] = ['lockup', 'wheelspin', 'offTrack', 'abs', 'missedShift']
 /** ABS starts hidden, every run. In a car that has it there is an engagement
  *  per braking zone — 175 over eighteen laps of the Nordschleife — which would
  *  bury the thirty entries that mean something. Its card still shows the count,
@@ -26,7 +26,7 @@ const DEFAULT_HIDDEN = ['abs']
 
 /** Colour per kind, dark and light. Kept away from the lap colours so an event
  *  is never mistaken for a lap. */
-const TINT: Record<string, string> = {
+export const TINT: Record<string, string> = {
   lockup: 'text-rose-500',
   wheelspin: 'text-amber-500',
   offTrack: 'text-violet-500',
@@ -42,11 +42,13 @@ const LEAD_IN_S = 1
 const fmtAt = (t: number) =>
   `${Math.floor(t / 60)}:${(t % 60).toFixed(1).padStart(4, '0')}`
 
-export default function EventLog() {
+/** What happened in the session, which kinds are shown, and how to go and watch
+ *  one. Apart from the page, because the pit wall lays it out differently. */
+export function useEvents() {
   const t = useT()
   const {
     sessions, activeSessionId, selectedLapKeys, setSelectedLapKeys,
-    setCrosshairTime, units,
+    setCrosshairTime,
   } = useSessionStore()
   const [events, setEvents] = useState<LapEvent[]>([])
   const [loading, setLoading] = useState(false)
@@ -136,24 +138,89 @@ export default function EventLog() {
     window.dispatchEvent(new CustomEvent('sre-play-from', { detail: at }))
   }
 
-  if (!session) {
-    return <div className="flex-1 flex items-center justify-center">
-      <p className="text-sm text-muted-foreground">{t('noSessionLoaded')}</p>
-    </div>
+  return {
+    timed, hidden, toggleKind, counts, shown, repeats, jumpTo,
+    label: (k: string) => t(`event_${k}` as never) as string,
+    /** What to say instead of the events, if there are none to show */
+    message: !session ? t('noSessionLoaded') : loading && !events.length ? t('lapTableLoading') : error,
   }
-  if (loading && !events.length) {
-    return <div className="flex-1 flex items-center justify-center">
-      <p className="text-sm text-muted-foreground">{t('lapTableLoading')}</p>
-    </div>
-  }
-  if (error) {
-    return <div className="flex-1 flex items-center justify-center">
-      <p className="text-sm text-muted-foreground">{error}</p>
-    </div>
-  }
+}
+export type EventsModel = ReturnType<typeof useEvents>
 
+export function EventGrid({ model }: { model: EventsModel }) {
+  const t = useT()
+  const units = useSessionStore(s => s.units)
+  const { shown, timed, jumpTo, label } = model
   const su = speedUnit(units)
-  const label = (k: string) => t(`event_${k}` as never) as string
+  return (
+    <table className="w-full text-xs tabular-nums">
+      <thead>
+        <tr className="bg-secondary/40 border-b border-border text-[11px] text-foreground/80">
+          <th className="px-2 py-2 text-left font-semibold">{t('lapTableLap')}</th>
+          <th className="px-2 py-2 text-right font-semibold">{t('eventAt')}</th>
+          <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('eventRound')}</th>
+          <th className="px-2 py-2 text-left font-semibold border-l border-border">{t('eventWhat')}</th>
+          <th className="px-2 py-2 text-left font-semibold">{t('eventWheel')}</th>
+          <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('eventHow')}</th>
+          <th className="px-2 py-2 text-right font-semibold">{t('eventFor')}</th>
+          <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('lapTableVmax')}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {shown.map((e, i) => {
+          const full = timed.has(e.lap_number)
+          return (
+          <tr
+            key={`${e.session_time}-${e.kind}-${i}`}
+            onClick={() => jumpTo(e)}
+            title={full ? t('eventJump') : t('eventUntimedLap')}
+            className={`border-b border-border/40 last:border-0 cursor-pointer odd:bg-secondary/15 hover:bg-secondary/40 transition-colors ${
+              full ? '' : 'text-muted-foreground'
+            }`}
+          >
+            <td className="px-2 py-1.5 text-left font-semibold">
+              {e.lap_number}
+              {!full && <span className="text-[9px] font-normal opacity-70 ml-1">{t('eventUntimed')}</span>}
+            </td>
+            <td className="px-2 py-1.5 text-right">{fmtAt(e.at)}</td>
+            <td className="px-2 py-1.5 text-right border-l border-border">
+              {(e.lap_dist_pct * 100).toFixed(1)}<span className="opacity-45 text-[10px] ml-0.5">%</span>
+            </td>
+            <td className={`px-2 py-1.5 text-left font-semibold border-l border-border ${TINT[e.kind]}`}>
+              {label(e.kind)}
+            </td>
+            <td className="px-2 py-1.5 text-left text-muted-foreground">{e.corner ?? ''}</td>
+            <td className="px-2 py-1.5 text-right border-l border-border">
+              {/* Slip for a wheel, seconds for an excursion — the unit
+                  differs by kind, so it is spelled out on every row */}
+              {e.kind === 'offTrack' || e.kind === 'abs'
+                ? <>{e.magnitude.toFixed(1)}<span className="opacity-45 text-[10px] ml-0.5">s</span></>
+                : <>{e.magnitude.toFixed(0)}<span className="opacity-45 text-[10px] ml-0.5">%</span></>}
+            </td>
+            <td className="px-2 py-1.5 text-right">
+              {e.duration.toFixed(2)}<span className="opacity-45 text-[10px] ml-0.5">s</span>
+            </td>
+            <td className="px-2 py-1.5 text-right border-l border-border">
+              {speedFromMps(e.speed, units).toFixed(0)}
+              <span className="opacity-45 text-[10px] ml-0.5">{su}</span>
+            </td>
+          </tr>
+          )
+        })}
+      </tbody>
+    </table>
+  )
+}
+
+export default function EventLog() {
+  const t = useT()
+  const model = useEvents()
+  const { hidden, toggleKind, counts, shown, repeats, jumpTo, label, message } = model
+  if (message) {
+    return <div className="flex-1 flex items-center justify-center">
+      <p className="text-sm text-muted-foreground">{message}</p>
+    </div>
+  }
 
   return (
     <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-background">
@@ -213,62 +280,7 @@ export default function EventLog() {
       ) : (
         <div className="bg-card rounded-xl border border-border shadow-sm overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-xs tabular-nums">
-              <thead>
-                <tr className="bg-secondary/40 border-b border-border text-[11px] text-foreground/80">
-                  <th className="px-2 py-2 text-left font-semibold">{t('lapTableLap')}</th>
-                  <th className="px-2 py-2 text-right font-semibold">{t('eventAt')}</th>
-                  <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('eventRound')}</th>
-                  <th className="px-2 py-2 text-left font-semibold border-l border-border">{t('eventWhat')}</th>
-                  <th className="px-2 py-2 text-left font-semibold">{t('eventWheel')}</th>
-                  <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('eventHow')}</th>
-                  <th className="px-2 py-2 text-right font-semibold">{t('eventFor')}</th>
-                  <th className="px-2 py-2 text-right font-semibold border-l border-border">{t('lapTableVmax')}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {shown.map((e, i) => {
-                  const full = timed.has(e.lap_number)
-                  return (
-                  <tr
-                    key={`${e.session_time}-${e.kind}-${i}`}
-                    onClick={() => jumpTo(e)}
-                    title={full ? t('eventJump') : t('eventUntimedLap')}
-                    className={`border-b border-border/40 last:border-0 cursor-pointer odd:bg-secondary/15 hover:bg-secondary/40 transition-colors ${
-                      full ? '' : 'text-muted-foreground'
-                    }`}
-                  >
-                    <td className="px-2 py-1.5 text-left font-semibold">
-                      {e.lap_number}
-                      {!full && <span className="text-[9px] font-normal opacity-70 ml-1">{t('eventUntimed')}</span>}
-                    </td>
-                    <td className="px-2 py-1.5 text-right">{fmtAt(e.at)}</td>
-                    <td className="px-2 py-1.5 text-right border-l border-border">
-                      {(e.lap_dist_pct * 100).toFixed(1)}<span className="opacity-45 text-[10px] ml-0.5">%</span>
-                    </td>
-                    <td className={`px-2 py-1.5 text-left font-semibold border-l border-border ${TINT[e.kind]}`}>
-                      {label(e.kind)}
-                    </td>
-                    <td className="px-2 py-1.5 text-left text-muted-foreground">{e.corner ?? ''}</td>
-                    <td className="px-2 py-1.5 text-right border-l border-border">
-                      {/* Slip for a wheel, seconds for an excursion — the unit
-                          differs by kind, so it is spelled out on every row */}
-                      {e.kind === 'offTrack' || e.kind === 'abs'
-                        ? <>{e.magnitude.toFixed(1)}<span className="opacity-45 text-[10px] ml-0.5">s</span></>
-                        : <>{e.magnitude.toFixed(0)}<span className="opacity-45 text-[10px] ml-0.5">%</span></>}
-                    </td>
-                    <td className="px-2 py-1.5 text-right">
-                      {e.duration.toFixed(2)}<span className="opacity-45 text-[10px] ml-0.5">s</span>
-                    </td>
-                    <td className="px-2 py-1.5 text-right border-l border-border">
-                      {speedFromMps(e.speed, units).toFixed(0)}
-                      <span className="opacity-45 text-[10px] ml-0.5">{su}</span>
-                    </td>
-                  </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+            <EventGrid model={model} />
           </div>
         </div>
       )}

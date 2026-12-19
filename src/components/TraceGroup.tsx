@@ -22,10 +22,15 @@ interface LapChannelData {
   lap_dist_pct: number[]
 }
 
-export default function TraceGroup() {
+/** `only` narrows it to some of the groups, by label, for a layout whose own
+ *  navigation picks between them. One group needs no tab bar, and stepping
+ *  through them with [ and ] is then the layout's business. */
+export default function TraceGroup({ only }: { only?: string[] } = {}) {
   const t = useT()
   const { sessions, selectedLapKeys, crosshairTime, setCrosshairTime, setZoomDomain, setActiveTabLabel, lapMapFullscreen, setLapMapFullscreen, units } = useSessionStore()
-  const [activeGroup, setActiveGroup] = useState(0)
+  const [activeGroup, setActiveGroup] = useState(() =>
+    only ? Math.max(0, CHANNEL_GROUPS.findIndex(g => g.label === only[0])) : 0)
+  const scoped = !!only
   const [traces, setTraces] = useState<Record<string, LapTrace[]>>({})
   const [fetchError, setFetchError] = useState<string | null>(null)
   const [isFetching, setIsFetching] = useState(false)
@@ -56,6 +61,8 @@ export default function TraceGroup() {
       }
 
       if (fullscreenRef.current) return
+
+      if (scoped && (e.key === '[' || e.key === ']')) return
 
       if (e.key === '[') {
         const next = (activeGroupRef.current - 1 + CHANNEL_GROUPS.length) % CHANNEL_GROUPS.length
@@ -200,8 +207,8 @@ export default function TraceGroup() {
   return (
     <div className="flex flex-col h-full overflow-hidden">
       {/* Channel group tab bar */}
-      <div className="flex items-end gap-0.5 px-5 pt-2 shrink-0 border-b border-border bg-card overflow-x-auto">
-        {CHANNEL_GROUPS.map((g, i) => (
+      {(!only || only.length > 1) && <div className="flex items-end gap-0.5 px-5 pt-2 shrink-0 border-b border-border bg-card overflow-x-auto">
+        {CHANNEL_GROUPS.map((g, i) => only && !only.includes(g.label) ? null : (
           <button
             key={g.label}
             onClick={() => {
@@ -220,7 +227,7 @@ export default function TraceGroup() {
             {translateChannelLabel(g.label, t)}
           </button>
         ))}
-      </div>
+      </div>}
 
       {group.viewType === 'setup' && <SetupView />}
       {group.viewType === 'delta' && <DeltaView />}

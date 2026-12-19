@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useMemo, useCallback } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { useSessionStore, parseLapKey, getLapColor } from '@/store/session'
+import { useReplayStore, movePlayhead, type CameraMode } from '@/store/replay'
+import { useSessionStore, parseLapKey, getLapColor, type Session } from '@/store/session'
 import { useT } from '@/lib/i18n'
 import LoadingIndicator from '@/components/LoadingIndicator'
 import { speedFromMps, speedUnit, tempFromC, tempUnit, fuelFromL, fuelUnit, speedFromKph, type UnitSystem } from '@/lib/units'
@@ -10,6 +11,8 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js'
 import { storedTrack, type StoredTrack } from '../lib/trackGeometry'
 import { centreFromRacingLine } from '../lib/racingLineCentre'
+import { roadFromLaps, type RoadSample } from '../lib/roadFromLaps'
+import { modelForCar, type CarModelParts, type CarModelSpec } from '../lib/carModels'
 import { buildTrackside, onFootprint, paintTimingBoard, type Footprint, type TimingBoard } from '../lib/trackside'
 import {
   surfaceMaps, planarUV, tiled, buildSky, skyColours, buildEnvironment, treeModels, bushGeometry, barkTexture,
@@ -89,107 +92,6 @@ const SUN_DIST_M = 300
 const WORLD_UP = new THREE.Vector3(0, 1, 0)
 const SPEEDS = [0.25, 0.5, 1, 2, 4]
 const TRACE_SAMPLES = 220 // rolling telemetry history length (frames)
-
-// iRacing open-wheel car name patterns. The junior single-seaters name neither
-// their chassis nor a formula — iRacing calls them "USF2000", "USF Juniors" and
-// "Indy Pro 2000" — so they are matched by name.
-const OPEN_WHEEL_RE =
-  /formula|f1\b|f2\b|f3\b|f4\b|ir18|indycar|dallara|fr2\.0|ray|superformula|usf ?\d|usf ?juniors|indy pro/i
-
-const GT_MODEL_URL = '/carmodels/55z27frcahz4-P911GT/Porsche_911_GT2.obj'
-// A current formula car, stripped of its livery, cockpit and decals and
-// compressed by scripts/prepare-car-model.mjs
-const F1_MODEL_URL = '/carmodels/f1-2025/f1.glb'
-const MERC_MODEL_URL = '/carmodels/mercedesgt3/source/amg_evo_3.glb'
-// A Mazda MX-5 race car, straightened, split into paint and trim and compressed
-// by scripts/prepare-mx5-model.mjs. It stands in for the BMW M2 as well: the
-// nearest thing to a small front-engined saloon racer there is.
-const MX5_MODEL_URL = '/carmodels/mx5/mx5.glb'
-const PORSCHE_RE = /porsche/i
-const MX5_RE = /mx-?5|mazda|bmw ?m2\b/i
-
-// How to read a car model. The two OBJ cars name their parts "part 007" and
-// "default3", so their wheels and glazing have to be found by shape. The
-// Mercedes names every part, which is both exact and much cheaper — its 166
-// meshes would otherwise all go through the triangle-area test.
-interface CarModelParts {
-  corner: RegExp   // capture group 1 is the corner: LF | RF | LR | RR
-  spin: RegExp     // turns with the wheel
-  tyre: RegExp     // of those, the ones that take the tyre temperature colour
-  hide: RegExp     // never drawn
-  glass: RegExp    // darkened, like the glazing on the OBJ cars
-  lamp: RegExp     // brake lights
-  head: RegExp     // headlights — lit rather than darkened
-  /** Materials that take the lap colour. Everything else — carbon, rubber,
-   *  metal, glass — keeps its own, which is most of what makes a car look built
-   *  rather than dipped in paint. Without it the whole car is painted. */
-  paint?: RegExp
-  /** Of the rest, the ones that keep their own look — lamps and lenses. The
-   *  others go satin black, rims graphite and glazing dark tinted glass: a
-   *  livery's white trim does nothing for a car painted in a lap colour. */
-  keep?: RegExp
-}
-interface CarModelSpec {
-  url: string
-  rotY: number     // turn that brings the nose to +Z
-  openWheel: boolean
-  parts?: CarModelParts
-}
-
-const MERC_PARTS: CarModelParts = {
-  corner: /_(LF|RF|LR|RR)_/,
-  spin:   /^(TYRE|RIM|Disc)_/,
-  tyre:   /^TYRE_/,
-  // Motion-blur copies of the rims sit inside the real ones, and the interior
-  // is sealed behind glass that the lap colour turns opaque anyway. Sponsor
-  // banners, logos and number plates go too: a replay has no business wearing
-  // somebody's brands.
-  hide:   /BLUR|^INT_|Banner|Logo|numberplate|lumirank/i,
-  glass:  /EXT_Windows|Windshield/i,
-  lamp:   /Glass_Emissive_Rear/i,
-  head:   /Headlight_Glass|Glass_Emissive_Headlights/i,
-  paint:  /Carpaint/i,
-  keep:   /Emissive|Light|Lighthouse|AUX_LIGHT|Headlight/i,
-}
-
-const NEVER = /(?!)/
-const F1_PARTS: CarModelParts = {
-  corner: /_(LF|RF|LR|RR)_/,
-  spin:   /^(TYRE|RIM|DISC)_/,
-  tyre:   /^TYRE_/,
-  hide:   NEVER,
-  glass:  NEVER,
-  // No brake lights on a formula car; its rain light stands in, so braking
-  // still shows from behind
-  lamp:   /^RAINLIGHT_/,
-  head:   NEVER,
-  paint:  /^Paint$/,
-  // Its materials were made for this viewer already
-  keep:   /./,
-}
-
-const MX5_PARTS: CarModelParts = {
-  corner: /_(LF|RF|LR|RR)_/,
-  spin:   /^(TYRE|RIM|DISC)_/,
-  tyre:   /^TYRE_/,
-  hide:   NEVER,
-  glass:  /^GLASS_|^Glass$/,
-  lamp:   /^TAILLIGHT_/,
-  head:   /^HEADLIGHT_/,
-  paint:  /^Paint$/,
-  // Lenses and what sits behind them keep their look; the rest is made for
-  // this viewer already
-  keep:   /Light|LampHousing|Trim|Rubber|RimMetal/,
-}
-
-/** Which model stands in for a car, from its iRacing screen name */
-function modelForCar(carName: string): CarModelSpec {
-  if (OPEN_WHEEL_RE.test(carName)) return { url: F1_MODEL_URL, rotY: 0, openWheel: true, parts: F1_PARTS }
-  if (PORSCHE_RE.test(carName))    return { url: GT_MODEL_URL, rotY: Math.PI, openWheel: false }
-  if (MX5_RE.test(carName))        return { url: MX5_MODEL_URL, rotY: 0, openWheel: false, parts: MX5_PARTS }
-  // Already built nose at +Z with the left side at +X, so it needs no turn
-  return { url: MERC_MODEL_URL, rotY: 0, openWheel: false, parts: MERC_PARTS }
-}
 
 // Car models as loaded, kept for as long as the app runs. Every switch of
 // session rebuilds the scene, and each rebuild fetched, decoded and parsed its
@@ -312,7 +214,6 @@ const gearLabel = (gear: number): string =>
 
 /** The fixed cameras, plus `free` — the one the middle mouse button drives —
  *  and `track`, the whole circuit from above, which the middle mouse turns. */
-type CameraMode = 'chase' | 'cockpit' | 'front' | 'tv' | 'free' | 'track'
 
 interface WorldTF {
   centerLat: number
@@ -559,6 +460,69 @@ function sampleCentreline(lap: LapReplayData, tf: WorldTF): { pts: THREE.Vector3
     pts.push(toWorld(lap.lat[i], lap.lon[i], lap.alt[i], tf))
   }
   return { pts, back: back / n, pit: pitCount / Math.max(n, 1) }
+}
+
+/** Where the cars of a session ran and which tyres were on a kerb, for a circuit
+ *  with no stored road — see measuredRoad. Every lap counts, shown or not: each
+ *  one touches the edges somewhere else. Kept, since a session does not change. */
+interface RoadData { lat: number[]; lon: number[]; pass: number[]; kerbL: boolean[]; kerbR: boolean[]; surface: number[] }
+const roadData = new Map<string, RoadData>()
+const ROAD_LAPS = 40             // more say nothing new and take time to fetch
+async function loadRoadData(sess: Session) {
+  if (roadData.has(sess.id)) return
+  const avail = new Set(sess.available_channels.map(c => c.name))
+  if (!avail.has('TireLF_RumblePitch')) return         // recorded before iRacing logged it
+  const lapNumbers = sess.laps.filter(l => l.lap_time > 0).slice(0, ROAD_LAPS).map(l => l.lap_number)
+  // Ten values a second: a station every five metres or so, a lap at a time
+  const get = (channel: string) => avail.has(channel)
+    ? invoke<LapChannelData[]>('get_lap_channel_data', { sessionId: sess.id, lapNumbers, channel, stride: 6 })
+    : Promise.resolve([] as LapChannelData[])
+  const [lat, lon, speed, pit, surface, lf, rf, lr, rr] = await Promise.all(
+    ['Lat', 'Lon', 'Speed', 'OnPitRoad', 'PlayerTrackSurfaceMaterial',
+      'TireLF_RumblePitch', 'TireRF_RumblePitch', 'TireLR_RumblePitch', 'TireRR_RumblePitch'].map(get))
+  const out: RoadData = { lat: [], lon: [], pass: [], kerbL: [], kerbR: [], surface: [] }
+  lat.forEach((l, k) => {
+    for (let i = 0; i < l.samples.length; i++) {
+      if ((speed[k]?.samples[i] ?? 0) < 15 || (pit[k]?.samples[i] ?? 0) > 0.5 || !lon[k]) continue
+      out.lat.push(l.samples[i]); out.lon.push(lon[k].samples[i]); out.pass.push(l.lap_number)
+      out.kerbL.push((lf[k]?.samples[i] ?? 0) > 0 || (lr[k]?.samples[i] ?? 0) > 0)
+      out.kerbR.push((rf[k]?.samples[i] ?? 0) > 0 || (rr[k]?.samples[i] ?? 0) > 0)
+      out.surface.push(surface[k]?.samples[i] ?? 1)
+    }
+  })
+  roadData.set(sess.id, out)
+}
+
+/** The middle of the road and its half width along a driven line, measured from
+ *  where the session's laps touched the edges, with the guess from the racing
+ *  line filling in between. Null where the session has no such data. */
+function measuredRoad(line: THREE.Vector3[], data: RoadData | undefined, tf: WorldTF): { pts: THREE.Vector3[]; half: number[]; width: number; kerbs: NonNullable<StoredTrack['kerbs']> } | null {
+  if (!data?.lat.length || line.length < 50) return null
+  const M = tf.unitsPerMetre, n = line.length
+  const guess = centreFromRacingLine(line, ROAD_WIDTH_M / 2, CAR_WIDTH_M / 2, M)
+  // A plane in metres with north up, as roadFromLaps wants it: world north is -z
+  const plane = line.map(p => [p.x / M, -p.z / M] as const)
+  const closed = Math.hypot(plane[0][0] - plane[n - 1][0], plane[0][1] - plane[n - 1][1]) < 30
+  const left = line.map((_, i) => {
+    const a = plane[closed ? (i - 1 + n) % n : Math.max(0, i - 1)], b = plane[closed ? (i + 1) % n : Math.min(n - 1, i + 1)]
+    const tx = b[0] - a[0], ty = b[1] - a[1], l = Math.hypot(tx, ty) || 1
+    return [-ty / l, tx / l] as const
+  })
+  const expected = guess.map((g, i) => (g.x / M - plane[i][0]) * left[i][0] + (-g.z / M - plane[i][1]) * left[i][1])
+  const samples: RoadSample[] = data.lat.map((lat, i) => {
+    const p = toWorld(lat, data.lon[i], 0, tf), s = data.surface[i]
+    // iRacing's surface codes: 9 and 10 are paint, 15 and up grass, dirt, sand
+    return { x: p.x / M, y: -p.z / M, pass: data.pass[i], kerbL: data.kerbL[i], kerbR: data.kerbR[i], off: s >= 15, paint: s === 9 || s === 10 }
+  })
+  const e = roadFromLaps(plane, samples, { closed, expected, width: ROAD_WIDTH_M, trust: 0 })
+  return {
+    width: e.width, kerbs: e.kerbs,
+    half: Array.from(e.left, (l, i) => (l - e.right[i]) / 2),
+    pts: line.map((p, i) => {
+      const o = (e.left[i] + e.right[i]) / 2 * M
+      return new THREE.Vector3(p.x + left[i][0] * o, p.y, p.z - left[i][1] * o)
+    }),
+  }
 }
 
 // Light moving average over a centreline. Raw GPS jitter reads as phantom
@@ -1491,13 +1455,16 @@ function collectWheels(model: THREE.Object3D): CarWheel[] {
   return out
 }
 
-// Scale an OBJ model so the car WIDTH (shorter horizontal axis) = targetWidth, sit it on y = 0
-function fitToWorldUnits(model: THREE.Object3D, targetWidth = 2.5) {
+// Scale a model so the car WIDTH (shorter horizontal axis) = targetWidth and sit
+// it on y = 0 — or, true to size in metres, by the world's own scale. Every car
+// used to be drawn 2.1 m wide: a Legends car came out as big as a prototype, and
+// sat wider on the road than it drives.
+function fitToWorldUnits(model: THREE.Object3D, targetWidth: number | null, unitsPerMetre: number) {
   const box  = new THREE.Box3().setFromObject(model)
   const size = box.getSize(new THREE.Vector3())
   // Use the shorter of X and Z — that's the car width, not the length
   const carWidth = Math.min(size.x, size.z)
-  const scale = targetWidth / Math.max(carWidth, 0.001)
+  const scale = targetWidth == null ? unitsPerMetre : targetWidth / Math.max(carWidth, 0.001)
   model.scale.setScalar(scale)
   // Re-compute box after scaling and centre + ground the model
   const box2   = new THREE.Box3().setFromObject(model)
@@ -1586,7 +1553,42 @@ function WeatherIcon({ kind, color }: { kind: 'sun' | 'partly' | 'cloud' | 'rain
   )
 }
 
-export default function Replay3DViewer() {
+/** Compiles in the background and says when it is done, as three's compileAsync
+ *  does. That one keeps asking after a material that has been disposed of since,
+ *  a layout or a recording changed while it was loading, and throws from its
+ *  timer; this one lets go of it. It keeps to the programs asked for here: a
+ *  material can be given another one before these are done. */
+function compiled(renderer: THREE.WebGLRenderer, root: THREE.Object3D, camera: THREE.Camera, scene: THREE.Scene | null = null) {
+  const waiting = new Set<{ program?: WebGLProgram; isReady: () => boolean }>()
+  for (const m of renderer.compile(root, camera, scene)) {
+    const { currentProgram } = renderer.properties.get(m) as { currentProgram?: { program?: WebGLProgram; isReady: () => boolean } }
+    if (currentProgram) waiting.add(currentProgram)
+  }
+  return new Promise<void>(done => {
+    const look = () => {
+      for (const p of waiting) if (!p.program || p.isReady()) waiting.delete(p)
+      if (waiting.size) setTimeout(look, 10)
+      else done()
+    }
+    setTimeout(look, 10)
+  })
+}
+
+/** For a layout that brings its own controls. The viewer then draws the scene
+ *  and nothing else, and is driven through the replay store instead. */
+export interface BareOptions {
+  /** Pixels covered by the layout's own cards. The view is centred on what is
+   *  left, so the car does not end up underneath one of them. */
+  insets: { top: number; right: number; bottom: number; left: number }
+  /** The lap the camera follows */
+  followKey: string | null
+  /** Show the weather and tyre cards */
+  cards: boolean
+  /** Have them in the pit wall's own look: one on each side, square and opaque */
+  flat?: boolean
+}
+
+export default function Replay3DViewer({ bare }: { bare?: BareOptions } = {}) {
   const t = useT()
   const { sessions, selectedLapKeys, crosshairTime, setCrosshairTime, units } = useSessionStore()
   const mountRef = useRef<HTMLDivElement>(null)
@@ -1631,12 +1633,22 @@ export default function Replay3DViewer() {
   }
   const wetRef     = useRef(0)   // 0 dry … 1 soaked, set by the weather effect
   const rainRef    = useRef<{ mesh: THREE.Mesh; uniforms: { uTime: { value: number } } }>(null)
+  // The renderer outlives the scenes it draws. Each change of laps builds a new
+  // scene, and with a new renderer every one of its hundred shaders had to be
+  // built by the graphics driver all over again — longer than the scene itself.
+  // Scenes taken down wait in `retired` until the next one has its shaders, or
+  // the last user of each would take it along.
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null)
+  const retiredRef = useRef<(() => void)[]>([])
+  // The first frame is on screen; until then the loading sign covers the scene
+  const [sceneReady, setSceneReady] = useState(false)
+  /** The slowest call to the graphics card, for the frame diagnostics */
+  const gpuWatchRef = useRef({ wrapped: false, name: '', ms: 0 })
   // Bumped after each scene rebuild so the weather effect can re-apply itself
   const [sceneEpoch, setSceneEpoch] = useState(0)
 
-  // Pick the model from the car name: the Porsche stands in for Porsches, the
-  // formula car for open wheelers, the MX-5 for itself and the BMW M2, and the
-  // Mercedes GT3 for everything else.
+  // Pick the model from the car name: one for each class of car iRacing has.
+  // See lib/carModels.ts.
   //
   // Per lap, not per replay: laps of two cars round the same circuit can be
   // selected together, and one model for all of them put a Mercedes body on the
@@ -1667,7 +1679,7 @@ export default function Replay3DViewer() {
     return () => { cancelled = true; window.clearTimeout(start) }
   }, [libraryModels])
   // What the scene has to rebuild for — the models in play, in lap order
-  const modelKey = selectedLapKeys.map(k => modelFor(k).url).join('|')
+  // Set further down, from the laps that have arrived
 
   // Refs that the animation loop reads (avoids stale closures with useEffect deps)
   const playingRef = useRef(false)
@@ -1691,9 +1703,17 @@ export default function Replay3DViewer() {
   /** Keys held down to fly the track camera — W A S D, Q E, Shift */
   const flyKeysRef = useRef(new Set<string>())
   const followIdxRef = useRef(0)
+  const bareRef = useRef(bare)
+  bareRef.current = bare
+  const insetsRef = useRef(bare?.insets ?? null)
+  insetsRef.current = bare?.insets ?? null
   const unitsRef = useRef<UnitSystem>('metric')   // read by the animation loop
 
   const [laps, setLaps] = useState<LapReplayData[]>([])
+  // Of the laps on hand, not of those just picked: the picked ones arrive a
+  // moment later, and a key that changed before them built the whole scene twice,
+  // once more with the old laps and then again with the new
+  const modelKey = laps.map(l => modelFor(l.lapKey).url).join('|')
   const [loading, setLoading] = useState(false)
   const [playing, setPlaying] = useState(false)
   const [playbackSpeed, setPlaybackSpeed] = useState(1)
@@ -1894,6 +1914,13 @@ export default function Replay3DViewer() {
   useEffect(() => { unitsRef.current = units }, [units])
   // A new lap selection resets the camera to the first (fastest) lap
   useEffect(() => { setFollowIdx(0); followIdxRef.current = 0 }, [laps])
+  // …unless the layout around the viewer says which lap to follow
+  const followKey = bare?.followKey ?? null
+  useEffect(() => {
+    if (followKey == null) return
+    const i = laps.findIndex(l => l.lapKey === followKey)
+    if (i >= 0) setFollowIdx(i)
+  }, [laps, followKey])
   useEffect(() => {
     const read = () => setIsDark(document.documentElement.classList.contains('dark'))
     const obs = new MutationObserver(read)
@@ -1927,6 +1954,8 @@ export default function Replay3DViewer() {
     // Toggling laps quickly leaves several fetches in flight — without this an
     // older one can land last and overwrite the current selection's data
     let cancelled = false
+    // The cars along with their laps, so the scene finds them ready
+    for (const url of new Set(selectedLapKeys.map(k => modelFor(k).url))) loadCarModel(url).catch(() => { /* asked for again by the scene */ })
 
     ;(async () => {
       const out: LapReplayData[] = []
@@ -1984,6 +2013,9 @@ export default function Replay3DViewer() {
           })
         } catch { /* no GPS */ }
       }
+      // No road stored for this circuit: measure one, from all of the session's laps
+      const first = out.length ? sessions.find(s => s.id === parseLapKey(out[0].lapKey).sessionId) : undefined
+      if (first && !storedTrack(first.track_id)) await loadRoadData(first).catch(() => { /* guessed instead */ })
       if (cancelled) return   // a newer selection is already fetching
       setLaps(out)
       setLoading(false)
@@ -2123,7 +2155,11 @@ export default function Replay3DViewer() {
   // ── Three.js scene ─────────────────────────────────────────────────────────
   useEffect(() => {
     const mount = mountRef.current
-    if (!mount || laps.length === 0 || !tf) return
+    if (!mount || laps.length === 0 || !tf) {
+      for (const drop of retiredRef.current.splice(0)) drop()
+      return
+    }
+    setSceneReady(false)
 
     const { width, height } = mount.getBoundingClientRect()
     const w = width || 300
@@ -2156,7 +2192,17 @@ export default function Replay3DViewer() {
 
     // Renderer
     // The discrete graphics card where a laptop has two
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    const kept = rendererRef.current?.getContext().isContextLost() ? null : rendererRef.current
+    if (!kept) {
+      for (const drop of retiredRef.current.splice(0)) drop()
+      rendererRef.current?.dispose()
+      gpuWatchRef.current = { wrapped: false, name: '', ms: 0 }
+    }
+    const renderer = kept ?? new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' })
+    rendererRef.current = renderer
+    // Asking whether a shader came out right makes the browser wait for the
+    // graphics driver to finish it, one shader after another
+    renderer.debug.checkShaderErrors = false
     // The most pixels per CSS pixel the scene draws at; the animation loop lowers
     // it when frames run slow and brings it back when there is room
     const MAX_PIXEL_RATIO = Math.min(window.devicePixelRatio, 2)
@@ -2250,11 +2296,14 @@ export default function Replay3DViewer() {
     // Where the real centreline is known, the road goes around *that* instead.
     // Built from the driven line it centred the reference lap by construction,
     // so no amount of detail could ever show a car taking a kerb or running
-    // wide — the one thing the view is for. Without one, the middle is guessed
-    // from how the lap was driven: outside into a corner, inside at the apex,
-    // outside on the way out (see centreFromRacingLine).
-    const stored = storedTrack(
-      sessions.find(s => s.id === parseLapKey(laps[0].lapKey).sessionId)?.track_id)
+    // wide — the one thing the view is for. Without one, the road is measured
+    // from where the session's laps touched its edges (see measuredRoad), and
+    // failing that the middle is guessed from how the lap was driven: outside
+    // into a corner, inside at the apex, outside on the way out.
+    const roadSession = sessions.find(s => s.id === parseLapKey(laps[0].lapKey).sessionId)
+    const stored = storedTrack(roadSession?.track_id)
+    const drivenLine = smoothPath(cleanest.pts, 12, tf.unitsPerMetre)
+    const measured = stored ? null : measuredRoad(drivenLine, roadSession && roadData.get(roadSession.id), tf)
     // Everything below (road, curbs, runoff, terrain, trees) is offset from this
     // line, so it also has to be free of GPS jitter — see smoothPath
     // Both get smoothed. The stored line arrives evenly spaced, but its sideways
@@ -2263,7 +2312,7 @@ export default function Replay3DViewer() {
     // one side of the road to the other every few metres.
     const basePts = smoothPath(
       stored ? storedCentrelinePts(stored, cleanest.pts, tf)
-        : centreFromRacingLine(smoothPath(cleanest.pts, 12, tf.unitsPerMetre), ROAD_WIDTH_M / 2, CAR_WIDTH_M / 2, tf.unitsPerMetre),
+        : measured?.pts ?? centreFromRacingLine(drivenLine, ROAD_WIDTH_M / 2, CAR_WIDTH_M / 2, tf.unitsPerMetre),
       12, tf.unitsPerMetre)                              // ±12 m of track
     smoothHeights(basePts, 15, tf.unitsPerMetre)
     // The middle of the circuit and how far it reaches from there, for the
@@ -2285,14 +2334,14 @@ export default function Replay3DViewer() {
     // aligned with basePts. `perp` points to the car's right, so the positive
     // side takes the right edge. Without stored widths everything falls back to
     // the flat figure it used before.
-    const edgePos = stored?.edgeRight ? stored.edgeRight.map(v => v * M) : null
-    const edgeNeg = stored?.edgeLeft  ? stored.edgeLeft.map(v => v * M)  : null
+    const edgePos = (stored ? stored.edgeRight : measured?.half)?.map(v => v * M) ?? null
+    const edgeNeg = (stored ? stored.edgeLeft : measured?.half)?.map(v => v * M) ?? null
     const perPoint = !!(edgePos && edgeNeg)
     // How the road leans, from the car that drove it. Everything laid out across
     // the road takes this, so a banked corner is banked under the car instead of
     // leaving it tilted over a level surface.
     const bank = bankAlong(basePts, cleanest.lap, tf)
-    const ROAD_WIDTH = (stored ? stored.width : ROAD_WIDTH_M) * M
+    const ROAD_WIDTH = (stored?.width ?? measured?.width ?? ROAD_WIDTH_M) * M
     // Kerbs and paint are quoted life size, and the road is life size too
     const DETAIL = 1
     // Chase camera offsets, in metres. Framing follows the car, not the world:
@@ -2608,9 +2657,17 @@ export default function Replay3DViewer() {
     // White edge strips
     const halfW = ROAD_WIDTH / 2
     // Signed distance to an edge, offset outwards by `extra`
-    const edgeAt = (sign: number, extra = 0): number | number[] =>
-      perPoint ? (sign > 0 ? edgePos! : edgeNeg!).map(v => sign * (v + extra))
-               : sign * (halfW + extra)
+    // Kept once worked out: callers ask for one point at a time, thousands of
+    // them, and building the list for the whole lap on every question was well
+    // over half the time the scene took to load. Nobody writes to what they get.
+    const edgeLists = new Map<string, number[]>()
+    const edgeAt = (sign: number, extra = 0): number | number[] => {
+      if (!perPoint) return sign * (halfW + extra)
+      const key = `${sign},${extra}`
+      let list = edgeLists.get(key)
+      if (!list) edgeLists.set(key, list = (sign > 0 ? edgePos! : edgeNeg!).map(v => sign * (v + extra)))
+      return list
+    }
     const edgeSlice = (sign: number, extra: number, from: number, to: number): number | number[] => {
       const d = edgeAt(sign, extra)
       return typeof d === 'number' ? d : d.slice(from, to)
@@ -2883,10 +2940,13 @@ export default function Replay3DViewer() {
     }
 
     // Inner apex curbs stay per-corner (short, centred on apex, no merging needed)
+    const apexCurbs: { side: number; s: number; e: number }[] = []
     for (const c of corners2) {
       const span = c.end - c.start
       const aR = Math.max(5, Math.round(span * 0.28))
-      addCurb(Math.max(0, c.apex - aR), Math.min(n, c.apex + aR + 1), c.side)
+      const s = Math.max(0, c.apex - aR), e = Math.min(n, c.apex + aR + 1)
+      addCurb(s, e, c.side)
+      apexCurbs.push({ side: c.side, s, e })
     }
     // Outer curbs: collect entry + exit ranges per side, then merge adjacent ones
     const outerCurbSegs: Record<string, {s: number; e: number}[]> = { '1': [], '-1': [] }
@@ -2897,6 +2957,20 @@ export default function Replay3DViewer() {
       const pad = idxFor(15)
       outerCurbSegs[side].push({ s: Math.max(0, c.start - pad), e: Math.min(n, c.start + eR) })
       outerCurbSegs[side].push({ s: Math.max(0, c.end - eR),    e: Math.min(n, c.end + pad) })
+    }
+    // And wherever a tyre was felt on one. The part an apex kerb covers already is
+    // left out: two on top of each other flicker.
+    const felt = stored ? stored.kerbs : measured?.kerbs
+    for (const [side, runs] of [[1, felt?.right ?? []], [-1, felt?.left ?? []]] as [number, [number, number][]][]) {
+      for (const [from, to] of runs) {
+        let parts = [{ s: from, e: Math.min(n, to + 1) }]
+        for (const a of apexCurbs) {
+          if (a.side !== side) continue
+          parts = parts.flatMap(p => a.e <= p.s || a.s >= p.e ? [p]
+            : [{ s: p.s, e: Math.min(p.e, a.s + 1) }, { s: Math.max(p.s, a.e - 1), e: p.e }])
+        }
+        outerCurbSegs[String(side)].push(...parts.filter(p => p.e - p.s > 1))
+      }
     }
     for (const [side, segs] of Object.entries(outerCurbSegs)) {
       for (const seg of mergeSegs(segs)) {
@@ -3197,7 +3271,7 @@ export default function Replay3DViewer() {
         ctx.font = '900 170px "Arial Black", "Segoe UI Black", system-ui, sans-serif'
         ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
         ctx.fillText(String(n), S, S / 2 + 8)
-        const tex = new THREE.CanvasTexture(cv)
+        const tex = own(new THREE.CanvasTexture(cv))
         tex.colorSpace = THREE.SRGBColorSpace
         // Mipmaps are what blurred it away; anisotropy keeps it legible at an angle
         tex.generateMipmaps = false
@@ -4279,9 +4353,12 @@ export default function Replay3DViewer() {
       polygonOffset: true, polygonOffsetFactor: -5, polygonOffsetUnits: -10,
     })
 
+    // The scene is on screen and drawn every frame
+    let running = false
+    const arrivals: Promise<void>[] = []
     for (const { spec, lapIdx } of byModel.values()) {
       const { url: modelUrl, parts: modelParts, openWheel } = spec
-      loadCarModel(modelUrl)
+      arrivals.push(loadCarModel(modelUrl)
         .then((baseModel: THREE.Group) => {
           if (loadCancelled) return
           // Parts that are never seen: motion-blur rim copies inside the real
@@ -4291,10 +4368,8 @@ export default function Replay3DViewer() {
           // bounding box, and three applies position outside the rotation. Centring
           // before rotating left the F1 sitting 0.18 units off its own axis — beside
           // its racing line, and every zone measured from the box was off with it.
-          // Porsche faces -Z natively → flip 180°; F1 faces +X → -90°; the
-          // Mercedes is already built nose at +Z.
-          baseModel.rotation.y = spec.rotY
-          fitToWorldUnits(baseModel, CAR_WIDTH_M * M)
+          // Every model is built nose at +Z, so none needs a turn now.
+          fitToWorldUnits(baseModel, spec.width == null ? null : spec.width * M, M)
           // Split the wheels off before cloning — clones share geometry, so the
           // re-homing must happen exactly once
           prepareWheels(baseModel, modelParts)
@@ -4352,8 +4427,9 @@ export default function Replay3DViewer() {
             ? grouped(vertices(m => modelParts.head.test(m.name)))
             : grouped(vertices(() => true, true))
           // A closed car whose lenses were not found still has headlights: at the
-          // front corners, where a GT car's sit, well back from the splitter
-          if (!openWheel && headAt.length < 2) {
+          // front corners, where a GT car's sit, well back from the splitter. A
+          // model that names its parts says so itself: a sprint car has none.
+          if (!modelParts && !openWheel && headAt.length < 2) {
             const sz = carBox.getSize(new THREE.Vector3())
             headAt = [-1, 1].map(sx => new THREE.Vector3(sx * sz.x * 0.34, carBox.min.y + sz.y * 0.5, carBox.max.z - sz.z * 0.1))
           }
@@ -4456,6 +4532,10 @@ export default function Replay3DViewer() {
               scene.remove(carGroups[i])
               scene.add(group)
               carGroups[i] = group
+              // The soft patch takes the car's own footprint: it is cut for one
+              // 2.1 m wide and 4.7 m long
+              const foot = carBox.getSize(new THREE.Vector3())
+              shadows[i].scale.set(foot.x / (2.1 * M), 1, foot.z / (4.7 * M))
             }
             // The cars can bring lights of their own — the headlight beams at
             // the blue hour — and a change in the number of lights makes every
@@ -4464,13 +4544,16 @@ export default function Replay3DViewer() {
             // the pit building, one after another, each stopping the replay for
             // a tenth of a second on the way round. Rebuilt now, in the
             // background, for the whole scene at once.
-            renderer.compileAsync(scene, camera).catch(() => { /* compiled on first use instead */ })
+            if (running) compiled(renderer, scene, camera)
           }
+          // Before the first frame the cars simply belong to the scene, and
+          // their shaders and lamps are built with everything else
+          if (!running) { swap(); return }
           const staging = new THREE.Group()
           for (const { group } of built) staging.add(group)
-          renderer.compileAsync(staging, camera, scene).then(swap, swap)
+          compiled(renderer, staging, camera, scene).then(swap)
         })
-        .catch(() => { /* model failed to load — keep placeholder */ })
+        .catch(() => { /* model failed to load — keep placeholder */ }))
     }
 
 
@@ -4517,6 +4600,19 @@ export default function Replay3DViewer() {
     let tvCamInterval = 7000         // ms; randomised on each switch
     let tvFovCurrent = 38
 
+    // What the layout's cards leave free, as the middle of the view. Set again
+    // only when the cards or the window changed.
+    let insetKey = ''
+    const applyInsets = () => {
+      const i = insetsRef.current
+      const { clientWidth: cw, clientHeight: ch } = mount
+      const key = i ? `${cw},${ch},${i.top},${i.right},${i.bottom},${i.left}` : ''
+      if (key === insetKey) return
+      insetKey = key
+      if (!i || !cw || !ch) camera.clearViewOffset()
+      else camera.setViewOffset(cw, ch, (i.right - i.left) / 2, (i.bottom - i.top) / 2, cw, ch)
+    }
+
     // Animation loop
     let lastMs: number | null = null
     let frame = 0
@@ -4533,7 +4629,11 @@ export default function Replay3DViewer() {
     // Where the car was last frame, so a jump can be told from driving
     let camLastX = 0, camLastZ = 0
     const tMin = pLap.timestamps[0]
-    const tMax = pLap.timestamps[pLap.timestamps.length - 1]
+    // The first lap's length, as the slider has it. A layout of its own runs on
+    // until the slowest lap is home, or that car would never reach the line.
+    const tMax = insetsRef.current
+      ? Math.max(...laps.map(l => tMin + l.timestamps[l.timestamps.length - 1] - l.timestamps[0]))
+      : pLap.timestamps[pLap.timestamps.length - 1]
 
     // No resolution that follows the frame rate: judged on an average, a single
     // long frame could pull it down, and every change of it reallocates the
@@ -4545,28 +4645,52 @@ export default function Replay3DViewer() {
     // stones out of a gravel trap, the full trees of a stretch of wood coming
     // into range each stopped the replay for a moment. The compile takes in
     // hidden objects too, and finishes in the background.
-    renderer.compileAsync(scene, camera).catch(() => { /* compiled on first use instead */ })
-
+    // See `begin` below, which does that and then starts the animation.
+    //
     // Every stretch of wood drawn once, both levels of detail and their shadows,
-    // into a picture nobody sees. The first time a stretch came into range its
+    // into a corner of the picture, under the loading sign. The first time a stretch came into range its
     // full trees went to the graphics card, and on Windows that held the frame
     // for a tenth of a second — at racing speed one stretch after another, the
     // replay hitching all the way down a wooded straight. Done here, it is part
     // of loading instead.
-    {
-      const warm = new THREE.WebGLRenderTarget(64, 64)
+    const warmUp = () => {
       const shown: THREE.Object3D[] = [], culled: THREE.Object3D[] = []
       for (const b of treeLods) for (const o of [...b.near, ...b.far]) {
         if (!o.visible) { o.visible = true; shown.push(o) }
         if (o.frustumCulled) { o.frustumCulled = false; culled.push(o) }
       }
       sun.castShadow = true
-      renderer.setRenderTarget(warm)
+      // Onto the canvas itself: a separate picture has no tone mapping, and
+      // three builds every shader a second time for that
+      const size = renderer.getSize(new THREE.Vector2())
+      renderer.setViewport(0, 0, 64, 64)
       renderer.render(scene, camera)
-      renderer.setRenderTarget(null)
+      renderer.setViewport(0, 0, size.x, size.y)
       for (const o of shown) o.visible = false
       for (const o of culled) o.frustumCulled = true
-      warm.dispose()
+    }
+    const begin = async () => {
+      // The cars come first if they can: their lamps count among the lights,
+      // and every shader is built for a number of lights. Not for ever, though.
+      await Promise.race([Promise.all(arrivals), new Promise(r => setTimeout(r, 1500))])
+      if (loadCancelled) return
+      running = true
+      // The video walls' picture is such a separate one, so it has its own. Both
+      // at once: the driver builds them side by side.
+      let walls: Promise<void> | null = null
+      if (wallRT) {
+        renderer.setRenderTarget(wallRT)
+        walls = compiled(renderer, scene, camera)
+        renderer.setRenderTarget(null)
+      }
+      await Promise.all([walls, compiled(renderer, scene, camera)])
+      if (loadCancelled) return
+      warmUp()
+      // What the scene before this one held, now that the shaders both use are
+      // in use here
+      for (const drop of retiredRef.current.splice(0)) drop()
+      rafRef.current = requestAnimationFrame(animate)
+      setSceneReady(true)
     }
     // Paused with nothing moving, the picture only changes with the wind in the
     // trees: drawn at a quarter of the rate then. Anything that moves the view or
@@ -4596,10 +4720,9 @@ export default function Replay3DViewer() {
     // texture upload, a shader link, a buffer upload or a draw. Installed the
     // first time the diagnostics are shown, since timing every call costs a
     // little; after that it only measures while they are on.
-    let slowGl = { name: '', ms: 0 }
-    let glWrapped = false
+    const gpuWatch = gpuWatchRef.current
     const wrapGl = () => {
-      glWrapped = true
+      gpuWatch.wrapped = true
       const gl = renderer.getContext() as unknown as Record<string, unknown>
       const proto = Object.getPrototypeOf(gl)
       for (const name of Object.getOwnPropertyNames(proto)) {
@@ -4612,7 +4735,7 @@ export default function Replay3DViewer() {
           const t0 = performance.now()
           const r = orig.apply(gl, args)
           const d = performance.now() - t0
-          if (d > slowGl.ms) slowGl = { name, ms: d }
+          if (d > gpuWatch.ms) { gpuWatch.name = name; gpuWatch.ms = d }
           return r
         }
       }
@@ -4651,7 +4774,7 @@ export default function Replay3DViewer() {
       rafRef.current = requestAnimationFrame(animate)
       const frameMs = lastMs != null ? now - lastMs : 16
       tFrameStart = performance.now()
-      if (statsOnRef.current && !glWrapped) wrapGl()
+      if (statsOnRef.current && !gpuWatch.wrapped) wrapGl()
       const dt = lastMs != null ? Math.min((now - lastMs) / 1000, 0.05) : 0
       lastMs = now
       frame++
@@ -4666,6 +4789,8 @@ export default function Replay3DViewer() {
       }
 
       const t = currentTimeRef.current
+      movePlayhead(t)
+      applyInsets()
 
       // Update car positions + orientation + HUD DOM (direct writes — no React state)
       // Each lap has its own absolute timestamp base — shift so all laps progress
@@ -4937,7 +5062,7 @@ export default function Replay3DViewer() {
             // The channels are 0-1 ratios despite their '%' unit.
             const setH = (el: HTMLDivElement | null, ratio: number | null) => {
               if (!el) return
-              el.style.height = `${Math.max(3, Math.min(15, (ratio ?? 1) * 15))}px`
+              el.style.height = `${Math.max(19, Math.min(94, (ratio ?? 1) * 94))}%`
             }
             setH(bands[0], wl); setH(bands[1], wm); setH(bands[2], wr)
             const el = tyreWearRefs.current[c]
@@ -4952,7 +5077,7 @@ export default function Replay3DViewer() {
           const absOn = (lap.absActive[idx] ?? 0) > 0.5
           const absEl = absLampRef.current
           if (absEl) {
-            absEl.style.color = absOn ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
+            absEl.style.color = absOn ? '#ffffff' : bareRef.current?.flat ? '' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
             absEl.style.background = absOn ? '#e0a020' : 'transparent'
           }
           const rearSlip = (['LR', 'RR'] as Corner[]).some(c => {
@@ -4962,7 +5087,7 @@ export default function Replay3DViewer() {
           })
           const spinEl = spinLampRef.current
           if (spinEl) {
-            spinEl.style.color = rearSlip ? '#ffffff' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
+            spinEl.style.color = rearSlip ? '#ffffff' : bareRef.current?.flat ? '' : (isDark ? 'rgba(255,255,255,0.55)' : 'rgba(15,23,42,0.5)')
             spinEl.style.background = rearSlip ? '#d8402c' : 'transparent'
           }
         }
@@ -5136,14 +5261,16 @@ export default function Replay3DViewer() {
           // fixed to the car, pitching under braking and rolling over the kerbs
           // with it. Placed off the formula model, a car 2 m wide: the air box
           // tops out at 1.06 m, the halo's hoop at 0.95 m around z = 0.
-          const s = CAR_WIDTH_M * M / 2.0
+          // The other single-seaters say themselves where it goes.
+          const own = modelFor((laps[followIdxRef.current] ?? laps[0]).lapKey).halo
+          const y = own?.y ?? 1.36, z = own?.z ?? -0.68
           car0.updateMatrixWorld()
           // Just behind the halo's hoop and above the intake: the whole hoop in
           // frame, the cockpit under it, mirrors and front wheels either side.
           // Tipped some 19° down, which puts the horizon a quarter of the way
           // down the frame and the halo in the lower half.
-          cameraPosRef.current.set(0, 1.36 * s, -0.68 * s).applyMatrix4(car0.matrixWorld)
-          cameraTargetRef.current.set(0, (1.36 - 3.4) * s, (-0.68 + 10) * s).applyMatrix4(car0.matrixWorld)
+          cameraPosRef.current.set(0, y * M, z * M).applyMatrix4(car0.matrixWorld)
+          cameraTargetRef.current.set(0, (y - 3.4) * M, (z + 10) * M).applyMatrix4(car0.matrixWorld)
           haloUp.set(0, 1, 0).applyQuaternion(car0.quaternion)
         } else if (cameraModeRef.current === 'cockpit') {
           // Bonnet cam — sits just over the nose, snappier follow than the chase
@@ -5553,15 +5680,15 @@ export default function Replay3DViewer() {
             renders: renderCountRef.current - lastRenders, extras: loadingExtrasRef.current ? 1 : 0 }
         }
         prevFrame = { gap: frameMs, cars: tCars - tFrameStart, rest: tBeforeDraw - tCars, draw: tEnd - tBeforeDraw,
-          outside, events: frameEvents, gc, at: now, late, betweenGc: 0, glName: slowGl.name, glMs: slowGl.ms, taskMs: 0, taskName: '', renders: 0, extras: 0 }
-        slowGl = { name: '', ms: 0 }
+          outside, events: frameEvents, gc, at: now, late, betweenGc: 0, glName: gpuWatch.name, glMs: gpuWatch.ms, taskMs: 0, taskName: '', renders: 0, extras: 0 }
+        gpuWatch.name = ''; gpuWatch.ms = 0
         prevCpuEnd = tEnd; prevHeap = heap
         if (now - s.shownAt > 500) paintStats(now)
       }
       frameEvents = 0
     }
-    rafRef.current = requestAnimationFrame(animate)
-    // Scene is ready — let the weather effect populate clouds / rain / fog
+    begin()
+    // Scene is built — let the weather effect populate clouds / rain / fog
     setSceneEpoch(e => e + 1)
 
     return () => {
@@ -5574,28 +5701,36 @@ export default function Replay3DViewer() {
       ambientRef.current = null
       roadMatRef.current = null
       skyRef.current = null
-      envRT.dispose()
-      wallRT?.dispose()
       carEnvMap = null
-      ownTextures.forEach(t => t.dispose())
       rainRef.current = null
       cloudGroupsRef.current = []
       carWheelsRef.current = []
       carLightsRef.current = []
-      scene.traverse(obj => {
-        const mesh = obj as THREE.Mesh
-        if (mesh.geometry) mesh.geometry.dispose()
-        const mat = mesh.material
-        if (Array.isArray(mat)) mat.forEach(m => m.dispose())
-        else if (mat) (mat as THREE.Material).dispose()
+      retiredRef.current.push(() => {
+        envRT.dispose()
+        wallRT?.dispose()
+        ownTextures.forEach(t => t.dispose())
+        scene.traverse(obj => {
+          const mesh = obj as THREE.Mesh
+          if (mesh.geometry) mesh.geometry.dispose()
+          if ((obj as THREE.InstancedMesh).isInstancedMesh) (obj as THREE.InstancedMesh).dispose()
+          if ((obj as THREE.Light).isLight) (obj as THREE.Light).dispose()
+          for (const mat of [mesh.material, mesh.customDepthMaterial].flat()) mat?.dispose()
+        })
       })
-      renderer.dispose()
       if (mount.contains(renderer.domElement)) mount.removeChild(renderer.domElement)
     }
     // modelKey, not openWheelCar: switching between two closed-wheel cars leaves
     // that flag unchanged and would keep the previous model on screen. The key
     // names every lap's model, so a swap in any one of them rebuilds.
   }, [laps, tf, modelKey, isDark, lightPhase])
+
+  // The viewer is closed: the last scene goes, and the renderer with it
+  useEffect(() => () => {
+    for (const drop of retiredRef.current.splice(0)) drop()
+    rendererRef.current?.dispose()
+    rendererRef.current = null
+  }, [])
 
   // ── Weather visuals ────────────────────────────────────────────────────────
   // Cloud cover follows Skies, rain follows Precipitation, visibility follows
@@ -5936,8 +6071,22 @@ export default function Replay3DViewer() {
     // What the middle mouse swings the track camera round, and how far off it is
     let pivot: { x: number; y: number; z: number; r: number } | null = null
 
+    const toFree = () => {
+      if (cameraModeRef.current === 'free' || cameraModeRef.current === 'track') return
+      orbitRef.current.init = true
+      cameraModeRef.current = 'free'
+      setCameraMode('free')
+      syncCameraMoved()
+    }
+
     const move = (e: MouseEvent) => {
       if (!drag) return
+      // The left button turns the view only once it is really dragged, so that
+      // a mere click on the picture leaves the camera where it is
+      if (drag.button === 0 && cameraModeRef.current !== 'free' && cameraModeRef.current !== 'track') {
+        if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return
+        toFree()
+      }
       if (cameraModeRef.current === 'track' && drag.button === 2) {
         // The ground follows the mouse: dragged right, the circuit moves right.
         // A pixel is as much ground as the view spans at the point it looks at.
@@ -5998,7 +6147,9 @@ export default function Replay3DViewer() {
       // and only on the picture itself, not on the buttons laid over it
       const trackCam = cameraModeRef.current === 'track'
       const pan = e.button === 2 && trackCam
-      const look = e.button === 0 && trackCam && (e.target as HTMLElement | null)?.tagName === 'CANVAS'
+      // In a layout where the scene is the whole window, the left button turns
+      // the other cameras too
+      const look = e.button === 0 && (trackCam || !!insetsRef.current) && (e.target as HTMLElement | null)?.tagName === 'CANVAS'
       if (e.button !== 1 && !pan && !look) return
       if (drag) return
       e.preventDefault()   // no middle-click autoscroll
@@ -6014,12 +6165,7 @@ export default function Replay3DViewer() {
         return
       }
       // The track camera stays itself and turns; the others give way to the free one
-      if (cameraModeRef.current !== 'free' && cameraModeRef.current !== 'track') {
-        orbitRef.current.init = true
-        cameraModeRef.current = 'free'
-        setCameraMode('free')
-        syncCameraMoved()
-      }
+      toFree()
       el.style.cursor = 'grabbing'
       document.addEventListener('mousemove', move)
       document.addEventListener('mouseup', up)
@@ -6064,17 +6210,15 @@ export default function Replay3DViewer() {
 
   // ── Playback controls ──────────────────────────────────────────────────────
   const togglePlay = useCallback(() => {
-    setPlaying(p => {
-      if (p) {
-        // Pausing: immediately lock crosshair to current playback position
-        // so the animate loop doesn't snap back to a stale crosshairTime
-        const t = currentTimeRef.current
-        crosshairRef.current = t
-        setCrosshairTime(t)
-        setCurrentT(t)
-      }
-      return !p
-    })
+    if (playingRef.current) {
+      // Pausing: immediately lock crosshair to current playback position
+      // so the animate loop doesn't snap back to a stale crosshairTime
+      const t = currentTimeRef.current
+      crosshairRef.current = t
+      setCrosshairTime(t)
+      setCurrentT(t)
+    }
+    setPlaying(!playingRef.current)
   }, [setCrosshairTime])
 
   // P shows and hides the frame diagnostics — switched off. Uncomment this, the
@@ -6136,6 +6280,30 @@ export default function Replay3DViewer() {
     return () => window.removeEventListener('keydown', onKey)
   }, [togglePlay])
 
+  // ── Remote control ─────────────────────────────────────────────────────────
+  // What a layout with its own controls needs: the state it shows and the
+  // handles it turns. See store/replay.ts.
+  const seek = useCallback((t: number) => {
+    currentTimeRef.current = t
+    crosshairRef.current = t
+    setCurrentT(t)
+    setCrosshairTime(t)
+  }, [setCrosshairTime])
+  useEffect(() => {
+    useReplayStore.getState().attach({
+      togglePlay, seek, resetCamera,
+      setPlaybackSpeed, setCameraMode, setLineMode,
+    })
+    return () => useReplayStore.getState().attach(null)
+  }, [togglePlay, seek, resetCamera])
+  useEffect(() => {
+    useReplayStore.setState({
+      playing, playbackSpeed, cameraMode, cameraMoved, lineMode,
+      loadedKeys: loading ? [] : laps.map(l => l.lapKey),
+      openWheel: !!laps[followIdx] && modelFor(laps[followIdx].lapKey).openWheel,
+    })
+  }, [playing, playbackSpeed, cameraMode, cameraMoved, lineMode, loading, laps, followIdx, modelFor])
+
   const pLap = laps[0]
   const tMin = pLap?.timestamps[0] ?? 0
   const tMax = pLap?.timestamps[pLap.timestamps.length - 1] ?? 1
@@ -6178,9 +6346,15 @@ export default function Replay3DViewer() {
       {/* Three.js canvas area — bg prevents flash before canvas mounts */}
       <div ref={mountRef} className="flex-1 min-h-0 relative overflow-hidden" style={{ backgroundColor: isDark ? '#1a1e2a' : '#9ec8e8' }}>
 
+        {!sceneReady && (
+          <div className="absolute inset-0 z-30 flex items-center justify-center bg-background">
+            <LoadingIndicator label={t('loading3d')} hint={t('loadingBig')} />
+          </div>
+        )}
+
         {/* Line colouring and camera, one row. Not stacked: the weather card
             sits directly underneath and swallowed the second row. */}
-        <div className="absolute top-2 right-2 flex gap-1 select-none">
+        {!bare && <div className="absolute top-2 right-2 flex gap-1 select-none">
           {(['lap', 'telemetry', 'delta'] as const).map(m => (
             <button key={m} onClick={() => setLineMode(m)}
               className={`lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5 ${lineMode === m ? 'lg-on' : ''}`}
@@ -6211,12 +6385,13 @@ export default function Replay3DViewer() {
             className={`lg-glass lg-btn text-[8px] font-bold px-1.5 py-0.5 ${realTime ? 'lg-on' : ''}`}>
             REAL TIME
           </button>
-        </div>
+        </div>}
 
 
         {/* Right-hand HUD column: the cards stack, so the tyre card follows the
             weather card's height instead of guessing an offset from the top */}
-        <div className="absolute top-9 right-2 flex flex-col gap-1.5 items-end">
+        {(!bare || bare.cards) && <div className={bare?.flat ? 'contents' : 'absolute top-9 right-2 flex flex-col gap-1.5 items-end'}
+          style={bare && !bare.flat ? { top: bare.insets.top, right: bare.insets.right } : undefined}>
 
         {/* Tyres — temperature per band, tread left, and the driver aids.
             Shows the lap the camera follows; values are written straight to the
@@ -6224,6 +6399,34 @@ export default function Replay3DViewer() {
         {laps.length > 0 && (() => {
           const txt    = isDark ? 'rgba(255,255,255,0.96)' : 'rgba(15,23,42,0.95)'
           const dim    = isDark ? 'rgba(255,255,255,0.66)' : 'rgba(15,23,42,0.64)'
+          if (bare?.flat) {
+            const followed = laps[followIdx] ?? laps[0]
+            return (
+              <div className="pw-card is-tyres" style={{ borderTopColor: getLapColor(followed.colorIndex) }} data-testid="card-tyres">
+                <button className="pw-card-head" onClick={() => setTyresOpen(o => !o)} aria-expanded={tyresOpen}>
+                  <b>{t('tyres')}</b>
+                  <span ref={absLampRef} className="pw-lamp ml-auto">ABS</span><span ref={spinLampRef} className="pw-lamp">SPIN</span>
+                  <i className="pw-card-fold" />
+                </button>
+                {tyresOpen && <div className="pw-tyres">
+                  {(['LF', 'RF', 'LR', 'RR'] as Corner[]).map(corner => (
+                    <div key={corner}>
+                      {/* Left, middle and right of the tyre; the colour stands as high as tread is left */}
+                      <div className="pw-tyre">
+                        {[0, 1, 2].map(b => (
+                          <div key={b}>
+                            <div ref={el => { tyreBandRefs.current[corner][b] = el }} />
+                            <span ref={el => { tyreTempRefs.current[corner][b] = el }} className="x-num">—</span>
+                          </div>
+                        ))}
+                      </div>
+                      <div className="pw-tyre-wear"><span className="x-sub">{corner}</span><span ref={el => { tyreWearRefs.current[corner] = el }} className="x-num">—</span></div>
+                    </div>
+                  ))}
+                </div>}
+              </div>
+            )
+          }
           const tyre = (corner: Corner) => (
             <div className="flex flex-col items-center gap-0.5">
               <div className="text-[7px] font-bold tracking-widest" style={{ color: dim }}>{corner}</div>
@@ -6305,6 +6508,25 @@ export default function Replay3DViewer() {
           if (c.rubber) rows.push([t('wRubber'), c.rubber.replace(/ usage$/, '')])
           if (c.timeOfDay) rows.push([t('wTime'), c.timeOfDay])
           if (!rows.length && c.trackTemp == null && !sky) return null
+          if (bare?.flat) return (
+            <div className="pw-card is-weather" data-testid="card-weather">
+              <button className="pw-card-head" onClick={() => setWeatherOpen(o => !o)} aria-expanded={weatherOpen} title={t('conditions')}>
+                <WeatherIcon kind={kind} color="currentColor" />
+                <b className="truncate">{sky ?? t('conditions')}</b>
+                <i className="pw-card-fold ml-auto" />
+              </button>
+              {weatherOpen && <>
+                {(c.trackTemp != null || c.airTemp != null) && <div className="pw-temps">
+                  {([[t('track'), c.trackTemp], [t('wAir'), c.airTemp]] as const).map(([label, v]) => v != null && (
+                    <div key={label}><span className="x-sub">{label}</span><span className="x-num">{tempFromC(v, units).toFixed(1)}<small>{tempUnit(units)}</small></span></div>
+                  ))}
+                </div>}
+                {rows.length > 0 && <dl className="pw-card-rows">
+                  {rows.map(([label, value]) => <div key={label}><dt className="x-sub">{label}</dt><dd>{value}</dd></div>)}
+                </dl>}
+              </>}
+            </div>
+          )
 
           const line   = isDark ? 'rgba(255,255,255,0.12)'  : 'rgba(15,23,42,0.12)'
           const txt    = isDark ? 'rgba(255,255,255,0.96)'  : 'rgba(15,23,42,0.95)'
@@ -6368,7 +6590,7 @@ export default function Replay3DViewer() {
           )
         })()}
 
-        </div>
+        </div>}
 
         {/* Frame diagnostics — toggled with P, written by the animation loop.
             Switched off, see the P key handler.
@@ -6380,7 +6602,7 @@ export default function Replay3DViewer() {
           style={{ top: 132, background: 'rgba(10,12,16,0.72)', color: '#e8edf2', zIndex: 5 }} /> */}
 
         {/* Track minimap — top-left, bare SVG on canvas */}
-        {trackMapData && (
+        {!bare && trackMapData && (
           <div className="absolute top-2 left-2 pointer-events-none select-none">
             <svg width="120" height="120" viewBox="0 0 100 100">
               <path d={trackMapData.d}
@@ -6406,7 +6628,7 @@ export default function Replay3DViewer() {
         )}
 
         {/* HUD panels — natural-width pills centered via translateX, scaled to fit */}
-        {laps.length > 0 && (
+        {!bare && laps.length > 0 && (
           <div className="absolute bottom-2 flex flex-row gap-2 pointer-events-none select-none"
             style={{
               left: '50%',
@@ -6544,7 +6766,7 @@ export default function Replay3DViewer() {
       </div>
 
       {/* Playback controls bar — adapts to light/dark */}
-      <div className="shrink-0 bg-neutral-900 dark:bg-neutral-900 border-t select-none border-white/8 dark:border-white/8" style={isDark ? {} : { backgroundColor: '#f1f5f9', borderColor: '#cbd5e1' }}>
+      {!bare && <div className="shrink-0 bg-neutral-900 dark:bg-neutral-900 border-t select-none border-white/8 dark:border-white/8" style={isDark ? {} : { backgroundColor: '#f1f5f9', borderColor: '#cbd5e1' }}>
         {/* Progress timeline. The part already played takes the accent colour —
             grey on grey said how far round the lap you were only by where the
             knob sat. */}
@@ -6642,7 +6864,7 @@ export default function Replay3DViewer() {
             <span className="opacity-45"> / {formatTime(tMax)}</span>
           </span>
         </div>
-      </div>
+      </div>}
     </div>
   )
 }

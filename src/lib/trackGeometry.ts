@@ -33,6 +33,12 @@ export interface StoredTrack {
    */
   kerbLeft?: number[]
   kerbRight?: number[]
+  /**
+   * Stretches a tyre was felt on a kerb, as first and last centreline point: from
+   * iRacing's rumble channels, by scripts/build-road.mjs. Certain where given,
+   * silent about kerbs nobody drove on.
+   */
+  kerbs?: { left: [number, number][]; right: [number, number][] }
   /** Metres between the driven reference lap and this centreline, from the fit */
   fitResidual?: number
   /** [lat, lon] pairs, evenly spaced, ordered around the lap */

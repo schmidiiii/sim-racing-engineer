@@ -789,7 +789,9 @@ function truss(out: [THREE.Vector3, THREE.Vector3, number][], a: THREE.Vector3, 
 function canvasTexture(w: number, h: number, paint: (c: CanvasRenderingContext2D) => void, repeat = false) {
   const cv = document.createElement('canvas')
   cv.width = w; cv.height = h
-  paint(cv.getContext('2d')!)
+  // Kept in main memory: `weather` reads the painting back, and fetching each of
+  // them from the graphics card held up the loading
+  paint(cv.getContext('2d', { willReadFrequently: true })!)
   const t = new THREE.CanvasTexture(cv)
   t.colorSpace = THREE.SRGBColorSpace
   if (repeat) t.wrapS = t.wrapT = THREE.RepeatWrapping

@@ -12,7 +12,7 @@ interface LapChannelData {
   lap_dist_pct: number[]
 }
 
-interface BrakeZone {
+export interface BrakeZone {
   entryDist: number
   exitDist: number
   entryIdx: number
@@ -44,9 +44,9 @@ const MIN_ZONE_M = 25
 /** How near two zones must be to count as the same corner, also in metres. Was
  *  4% of a lap, which is a kilometre of the Nordschleife — enough to pair up
  *  two entirely different corners. */
-const MATCH_M = 120
+export const MATCH_M = 120
 
-function detectBrakeZones(
+export function detectBrakeZones(
   brake: number[], lapDistPct: number[], speed: number[], trackLengthM: number,
 ): BrakeZone[] {
   const zones: BrakeZone[] = []

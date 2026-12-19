@@ -28,7 +28,7 @@ interface Transform {
 
 type MapChannel = 'Speed' | 'Throttle' | 'Brake' | 'Gear'
 
-const GEAR_COLORS = ['#888', '#6366f1', '#38bdf8', '#34d399', '#fbbf24', '#fb923c', '#ef4444', '#e879f9']
+export const GEAR_COLORS = ['#888', '#6366f1', '#38bdf8', '#34d399', '#fbbf24', '#fb923c', '#ef4444', '#e879f9']
 
 function valueToColor(val: number, mode: MapChannel, lo: number, hi: number): string {
   if (mode === 'Gear') return GEAR_COLORS[Math.max(0, Math.min(7, Math.round(val)))]

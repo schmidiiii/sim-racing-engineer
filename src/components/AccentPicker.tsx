@@ -51,7 +51,7 @@ export default function AccentPicker({ value, onChange }: {
   const my = R - Math.cos(rad) * R * (s / 100)
 
   return (
-    <div className="flex items-center gap-4">
+    <div className="x-accent flex items-center gap-4">
       <div
         ref={wheelRef}
         onPointerDown={e => { draggingRef.current = true; pick(e.clientX, e.clientY) }}

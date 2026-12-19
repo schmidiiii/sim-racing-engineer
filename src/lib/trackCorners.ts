@@ -1,4 +1,5 @@
 import { storedTrack } from '@/lib/trackGeometry'
+import official from '@/data/corners.json'
 
 // Corner data for iRacing tracks.
 // Sourced from official track guides, Wikipedia, and motorsport-reference.com.
@@ -7,10 +8,13 @@ import { storedTrack } from '@/lib/trackGeometry'
 //   2. Corner count only       → used to select the N most prominent GPS curvature peaks
 
 export interface CornerDef {
-  turn: number
+  /** As the circuit writes it: "5", "11b" — empty where it only has a name */
+  turn: string
   name?: string
   lat: number
   lon: number
+  /** Where round the lap it is, 0–1 */
+  pct?: number
 }
 
 // ─── Count-only tracks (speed-minima detection selects deepest N corners) ──
@@ -71,16 +75,21 @@ const COUNT_DB: { key: string; layouts: Record<string, number>; default: number 
 /** How far along the lap a name may sit from its corner's number */
 const NAME_REACH = 0.04
 
+// src/data/corners.json has all of that worked out already, from iRacing's own
+// track maps (scripts/build-corners.mjs). The labels stored with a track are what
+// is left for a circuit that is not in it.
 export function getCornersForTrack(trackId: number | null | undefined): CornerDef[] | null {
+  const known = (official as unknown as Record<string, [string, string | null, number, number, number][]>)[String(trackId)]
+  if (known) return known.map(([turn, name, pct, lat, lon]) => ({ turn, name: name ?? undefined, pct, lat, lon }))
   const stored = storedTrack(trackId)
   if (!stored?.corners?.length) return null
   const isNumber = (label: string) => /^\d+$/.test(label)
   const numbered = stored.corners.filter(c => isNumber(c.label))
   if (!numbered.length) {
-    return stored.corners.map((c, i) => ({ turn: i + 1, name: c.label, lat: c.lat, lon: c.lon }))
+    return stored.corners.map((c, i) => ({ turn: String(i + 1), name: c.label, pct: c.pct, lat: c.lat, lon: c.lon }))
   }
   const lapGap = (a: number, b: number) => { const d = Math.abs(a - b); return Math.min(d, 1 - d) }
-  const corners: CornerDef[] = numbered.map(c => ({ turn: Number(c.label), lat: c.lat, lon: c.lon }))
+  const corners: CornerDef[] = numbered.map(c => ({ turn: c.label, pct: c.pct, lat: c.lat, lon: c.lon }))
   // Nearest names first, so where two names reach for one number the closer keeps it
   // Some names come off the map cut short — Bathurst's "The Cutting" reads "The",
   // "Hell Corner" reads "Corner". A word like that alone names nothing.

@@ -113,9 +113,11 @@ const U = ({ children }: { children: string }) => (
   <span className="opacity-45 text-[10px] ml-0.5">{children}</span>
 )
 
-export default function LapTable() {
+/** The laps of the session, the figures over them and the fuel plan. Apart from
+ *  the page, because the pit wall lays the same things out differently. */
+export function useLapTable() {
   const t = useT()
-  const { sessions, activeSessionId, selectedLapKeys, toggleLap, units } = useSessionStore()
+  const { sessions, activeSessionId } = useSessionStore()
   const [summaries, setSummaries] = useState<LapSummary[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -297,53 +299,202 @@ export default function LapTable() {
     URL.revokeObjectURL(url)
   }
 
-  if (!session) {
-    return (
-      <div className="flex-1 flex items-center justify-center">
-        <p className="text-sm text-muted-foreground">{t('noSessionLoaded')}</p>
-      </div>
-    )
+  return {
+    session, summaries, pace, stint, bestSectors, idealLap, plan, groups, toggleGroup,
+    raceLen, setRaceLen, raceUnit, setRaceUnit, exported, exportCsv,
+    /** What to say instead of a table, if there is none to show */
+    message: !session ? t('noSessionLoaded')
+      : loading && summaries.length === 0 ? t('lapTableLoading') : error,
   }
+}
+export type LapTableModel = ReturnType<typeof useLapTable>
 
-  if (loading && summaries.length === 0) {
-    return (
-      <div className="flex-1 flex items-center justify-center">
-        <p className="text-sm text-muted-foreground">{t('lapTableLoading')}</p>
-      </div>
-    )
-  }
-
-  if (error) {
-    return (
-      <div className="flex-1 flex items-center justify-center">
-        <p className="text-sm text-muted-foreground">{error}</p>
-      </div>
-    )
-  }
-
-  const su = speedUnit(units)
-  const fu = fuelUnit(units)
-  const tu = tempUnit(units)
-  const pu = pressureUnit(units)
-  const nSec = bestSectors.length
-  const show = (g: ColGroup) => groups.has(g)
-
-  const cornerLabel: Record<typeof CORNERS[number], string> = {
-    LF: t('cornerLF'), RF: t('cornerRF'), LR: t('cornerLR'), RR: t('cornerRR'),
-  }
-
-  const groupLabel: Record<ColGroup, string> = {
+export const useColGroups = (): [ColGroup, string][] => {
+  const t = useT()
+  const label: Record<ColGroup, string> = {
     sectors: t('lapTableColSectors'),
     fuel: t('lapTableColFuel'),
     inputs: t('lapTableColInputs'),
     tyres: t('lapTableColTyres'),
     weather: t('lapTableColWeather'),
   }
+  return COL_GROUPS.map(g => [g, label[g]])
+}
+
+export function LapGrid({ model }: { model: LapTableModel }) {
+  const t = useT()
+  const { selectedLapKeys, toggleLap, units } = useSessionStore()
+  const { session, summaries, stint, bestSectors, groups } = model
+  const su = speedUnit(units)
+  const fu = fuelUnit(units)
+  const tu = tempUnit(units)
+  const pu = pressureUnit(units)
+  const nSec = bestSectors.length
+  const show = (g: ColGroup) => groups.has(g)
+  if (!session) return null
+
+  const cornerLabel: Record<typeof CORNERS[number], string> = {
+    LF: t('cornerLF'), RF: t('cornerRF'), LR: t('cornerLR'), RR: t('cornerRR'),
+  }
 
   // `edge` marks the first column of a group, which carries the heavier
   // divider. With two dozen numbers a row, the eye needs somewhere to rest.
   const td = 'px-2 py-1.5 text-right'
   const edge = 'border-l border-border'
+
+  return (
+    <table className="w-full text-xs tabular-nums border-collapse">
+      <thead>
+        <tr className="bg-secondary/40 border-b border-border">
+          <th className="px-2 py-1.5 text-left font-semibold align-bottom">
+            <span className="block text-[11px] leading-tight text-foreground/80">{t('lapTableLap')}</span>
+          </th>
+          <Th label={t('lapTableTime')} />
+          <Th label={t('lapTableGap')} />
+          {show('sectors') && Array.from({ length: nSec }, (_, i) => (
+            <Th key={i} label={`S${i + 1}`} edge={i === 0} />
+          ))}
+          {show('fuel') && <>
+            <Th label={t('lapTableUsed')} title={t('lapTableUsedHint')} edge />
+            <Th label={t('lapTableTank')} title={t('lapTableTankHint')} />
+          </>}
+          <Th label={t('lapTableVmax')} edge />
+          {show('inputs') && <>
+            <Th label={t('lapTableFull')} title={t('lapTableFullHint')} edge />
+            <Th label={t('lapTableBrake')} />
+            <Th label={t('lapTableCoast')} title={t('lapTableCoastHint')} />
+            <Th label={t('lapTableOverlap')} title={t('lapTableOverlapHint')} />
+            <Th label={t('lapTableReversals')} title={t('lapTableReversalsHint')} />
+          </>}
+          {show('tyres') && CORNERS.map((c, i) => (
+            <Th key={c} label={cornerLabel[c]} title={t('lapTableTyreHint')} edge={i === 0} />
+          ))}
+          {show('weather') && <>
+            <Th label={t('lapTableTrackTemp')} edge />
+            <Th label={t('lapTableAirTemp')} />
+          </>}
+          <Th label={t('lapTableOff')} edge />
+        </tr>
+      </thead>
+      <tbody>
+        {summaries.map((m, rowIdx) => {
+          const key = lapKey(session.id, m.lap_number)
+          const selIdx = selectedLapKeys.indexOf(key)
+          const selected = selIdx >= 0
+          const paceLap = isPaceLap(m)
+          const isBest = paceLap && m.lap_time === stint.best
+          // The rest of the app only compares laps iRacing timed in full —
+          // the sidebar does not even list the others. Letting them be
+          // picked here just leaves the delta view with nothing to compare.
+          const selectable = m.is_valid
+          return (
+            <tr
+              // Not the lap number alone: a session where the driver went
+              // back to the garage has its lap counter reset, so two
+              // segments carry the same number and React would draw only
+              // one of them
+              key={`${m.lap_number}-${rowIdx}`}
+              onClick={() => selectable && toggleLap(session.id, m.lap_number)}
+              title={selectable ? undefined : t('lapTableNotTimed')}
+              className={`border-b border-border/40 last:border-0 transition-colors ${
+                selectable ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'
+              } ${
+                // Selection is a plain highlight, not a colour: purple is
+                // reserved for the best time, the way a timing screen uses
+                // it, and two meanings in one colour read as one meaning
+                selected ? 'bg-secondary'
+                  : `odd:bg-secondary/15 ${selectable ? 'hover:bg-secondary/40' : ''}`
+              } ${paceLap ? '' : 'text-muted-foreground'}`}
+            >
+              <td className="px-2 py-1.5 text-left font-semibold">
+                <span className="inline-flex items-center gap-1.5">
+                  <span
+                    className="inline-block w-1.5 h-3 rounded-sm"
+                    style={{ background: selected ? getLapColor(selIdx) : 'transparent' }}
+                  />
+                  {m.lap_number}
+                  {m.out_lap && <span className="text-[9px] font-normal opacity-70">{t('lapTableOut')}</span>}
+                  {m.in_lap && <span className="text-[9px] font-normal opacity-70">{t('lapTableIn')}</span>}
+                </span>
+              </td>
+              <td className={`${td} ${isBest ? 'font-bold text-violet-500' : ''}`}>{fmtLap(m.lap_time)}</td>
+              <td className={`${td} text-muted-foreground`}>
+                {paceLap && stint.best > 0 ? fmtGap(m.lap_time - stint.best) : ''}
+              </td>
+              {show('sectors') && Array.from({ length: nSec }, (_, i) => {
+                const v = m.sectors[i]
+                const best = paceLap && v > 0 && Math.abs(v - bestSectors[i]) < 1e-6
+                return (
+                  <td key={i} className={`${td} ${i === 0 ? edge : ''} ${best ? 'font-bold text-violet-500' : ''}`}>
+                    {v > 0 ? fmtSector(v) : '–'}
+                  </td>
+                )
+              })}
+              {show('fuel') && <>
+                <td className={`${td} ${edge}`}>
+                  {m.fuel_used > 0 ? <>{fuelFromL(m.fuel_used, units).toFixed(2)}<U>{fu}</U></> : '–'}
+                </td>
+                <td className={td}>{fuelFromL(m.fuel_left, units).toFixed(1)}<U>{fu}</U></td>
+              </>}
+              <td className={`${td} ${edge}`}>
+                {speedFromMps(m.max_speed, units).toFixed(0)}<U>{su}</U>
+              </td>
+              {show('inputs') && <>
+                <td className={`${td} ${edge}`}>{m.throttle_full_pct.toFixed(0)}<U>%</U></td>
+                <td className={td}>{m.braking_pct.toFixed(0)}<U>%</U></td>
+                <td className={td}>{m.coasting_pct.toFixed(0)}<U>%</U></td>
+                <td className={td}>{m.overlap_pct.toFixed(1)}<U>%</U></td>
+                <td className={td}>{m.steering_reversals.toFixed(0)}<U>/min</U></td>
+              </>}
+              {show('tyres') && CORNERS.map((c, i) => {
+                const y = m.tyres.find(x => x.corner === c)
+                const cls = `${td} ${i === 0 ? edge : ''}`
+                if (!y) return <td key={c} className={cls}>–</td>
+                return (
+                  <td key={c} className={`${cls} whitespace-nowrap`}>
+                    {tempFromC(y.temp_m, units).toFixed(0)}<U>{tu}</U>
+                    <span className="opacity-30"> · </span>
+                    {(y.wear * 100).toFixed(0)}<U>%</U>
+                    <span className="opacity-30"> · </span>
+                    {/* kPa runs to three digits and needs none; psi is a
+                        two-digit number where a tenth still matters */}
+                    {(v => v.toFixed(v >= 100 ? 0 : 1))(pressureFromKpa(y.pressure, units))}<U>{pu}</U>
+                  </td>
+                )
+              })}
+              {show('weather') && <>
+                <td className={`${td} ${edge}`}>{tempFromC(m.track_temp, units).toFixed(1)}<U>{tu}</U></td>
+                <td className={td}>{tempFromC(m.air_temp, units).toFixed(1)}<U>{tu}</U></td>
+              </>}
+              <td className={`${td} ${edge} ${m.off_track > 0 ? 'text-rose-500 font-semibold' : ''}`}>
+                {m.off_track || ''}
+              </td>
+            </tr>
+          )
+        })}
+      </tbody>
+    </table>
+  )
+}
+
+export default function LapTable() {
+  const t = useT()
+  const units = useSessionStore(s => s.units)
+  const model = useLapTable()
+  const colGroups = useColGroups()
+  const {
+    summaries, pace, stint, idealLap, plan, groups, toggleGroup,
+    raceLen, setRaceLen, raceUnit, setRaceUnit, exported, exportCsv, message,
+  } = model
+  const fu = fuelUnit(units)
+
+  if (message) {
+    return (
+      <div className="flex-1 flex items-center justify-center">
+        <p className="text-sm text-muted-foreground">{message}</p>
+      </div>
+    )
+  }
 
   return (
     <div className="flex-1 overflow-auto bg-background p-4 space-y-4">
@@ -465,17 +616,17 @@ export default function LapTable() {
       </div>
 
       <div className="flex items-center gap-2 flex-wrap">
-        {COL_GROUPS.map(g => (
+        {colGroups.map(([g, label]) => (
           <button
             key={g}
             onClick={() => toggleGroup(g)}
             className={`text-xs font-semibold px-3 py-1.5 rounded-lg border transition-colors ${
-              show(g)
+              groups.has(g)
                 ? 'border-primary text-primary bg-primary/10'
                 : 'border-border text-muted-foreground hover:text-foreground hover:bg-secondary/60'
             }`}
           >
-            {groupLabel[g]}
+            {label}
           </button>
         ))}
         <button
@@ -497,137 +648,7 @@ export default function LapTable() {
           the page never scrolls sideways */}
       <div className="bg-card rounded-xl border border-border shadow-sm overflow-hidden">
         <div className="overflow-x-auto">
-        <table className="w-full text-xs tabular-nums border-collapse">
-          <thead>
-            <tr className="bg-secondary/40 border-b border-border">
-              <th className="px-2 py-1.5 text-left font-semibold align-bottom">
-                <span className="block text-[11px] leading-tight text-foreground/80">{t('lapTableLap')}</span>
-              </th>
-              <Th label={t('lapTableTime')} />
-              <Th label={t('lapTableGap')} />
-              {show('sectors') && Array.from({ length: nSec }, (_, i) => (
-                <Th key={i} label={`S${i + 1}`} edge={i === 0} />
-              ))}
-              {show('fuel') && <>
-                <Th label={t('lapTableUsed')} title={t('lapTableUsedHint')} edge />
-                <Th label={t('lapTableTank')} title={t('lapTableTankHint')} />
-              </>}
-              <Th label={t('lapTableVmax')} edge />
-              {show('inputs') && <>
-                <Th label={t('lapTableFull')} title={t('lapTableFullHint')} edge />
-                <Th label={t('lapTableBrake')} />
-                <Th label={t('lapTableCoast')} title={t('lapTableCoastHint')} />
-                <Th label={t('lapTableOverlap')} title={t('lapTableOverlapHint')} />
-                <Th label={t('lapTableReversals')} title={t('lapTableReversalsHint')} />
-              </>}
-              {show('tyres') && CORNERS.map((c, i) => (
-                <Th key={c} label={cornerLabel[c]} title={t('lapTableTyreHint')} edge={i === 0} />
-              ))}
-              {show('weather') && <>
-                <Th label={t('lapTableTrackTemp')} edge />
-                <Th label={t('lapTableAirTemp')} />
-              </>}
-              <Th label={t('lapTableOff')} edge />
-            </tr>
-          </thead>
-          <tbody>
-            {summaries.map((m, rowIdx) => {
-              const key = lapKey(session.id, m.lap_number)
-              const selIdx = selectedLapKeys.indexOf(key)
-              const selected = selIdx >= 0
-              const paceLap = isPaceLap(m)
-              const isBest = paceLap && m.lap_time === stint.best
-              // The rest of the app only compares laps iRacing timed in full —
-              // the sidebar does not even list the others. Letting them be
-              // picked here just leaves the delta view with nothing to compare.
-              const selectable = m.is_valid
-              return (
-                <tr
-                  // Not the lap number alone: a session where the driver went
-                  // back to the garage has its lap counter reset, so two
-                  // segments carry the same number and React would draw only
-                  // one of them
-                  key={`${m.lap_number}-${rowIdx}`}
-                  onClick={() => selectable && toggleLap(session.id, m.lap_number)}
-                  title={selectable ? undefined : t('lapTableNotTimed')}
-                  className={`border-b border-border/40 last:border-0 transition-colors ${
-                    selectable ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'
-                  } ${
-                    // Selection is a plain highlight, not a colour: purple is
-                    // reserved for the best time, the way a timing screen uses
-                    // it, and two meanings in one colour read as one meaning
-                    selected ? 'bg-secondary'
-                      : `odd:bg-secondary/15 ${selectable ? 'hover:bg-secondary/40' : ''}`
-                  } ${paceLap ? '' : 'text-muted-foreground'}`}
-                >
-                  <td className="px-2 py-1.5 text-left font-semibold">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        className="inline-block w-1.5 h-3 rounded-sm"
-                        style={{ background: selected ? getLapColor(selIdx) : 'transparent' }}
-                      />
-                      {m.lap_number}
-                      {m.out_lap && <span className="text-[9px] font-normal opacity-70">{t('lapTableOut')}</span>}
-                      {m.in_lap && <span className="text-[9px] font-normal opacity-70">{t('lapTableIn')}</span>}
-                    </span>
-                  </td>
-                  <td className={`${td} ${isBest ? 'font-bold text-violet-500' : ''}`}>{fmtLap(m.lap_time)}</td>
-                  <td className={`${td} text-muted-foreground`}>
-                    {paceLap && stint.best > 0 ? fmtGap(m.lap_time - stint.best) : ''}
-                  </td>
-                  {show('sectors') && Array.from({ length: nSec }, (_, i) => {
-                    const v = m.sectors[i]
-                    const best = paceLap && v > 0 && Math.abs(v - bestSectors[i]) < 1e-6
-                    return (
-                      <td key={i} className={`${td} ${i === 0 ? edge : ''} ${best ? 'font-bold text-violet-500' : ''}`}>
-                        {v > 0 ? fmtSector(v) : '–'}
-                      </td>
-                    )
-                  })}
-                  {show('fuel') && <>
-                    <td className={`${td} ${edge}`}>
-                      {m.fuel_used > 0 ? <>{fuelFromL(m.fuel_used, units).toFixed(2)}<U>{fu}</U></> : '–'}
-                    </td>
-                    <td className={td}>{fuelFromL(m.fuel_left, units).toFixed(1)}<U>{fu}</U></td>
-                  </>}
-                  <td className={`${td} ${edge}`}>
-                    {speedFromMps(m.max_speed, units).toFixed(0)}<U>{su}</U>
-                  </td>
-                  {show('inputs') && <>
-                    <td className={`${td} ${edge}`}>{m.throttle_full_pct.toFixed(0)}<U>%</U></td>
-                    <td className={td}>{m.braking_pct.toFixed(0)}<U>%</U></td>
-                    <td className={td}>{m.coasting_pct.toFixed(0)}<U>%</U></td>
-                    <td className={td}>{m.overlap_pct.toFixed(1)}<U>%</U></td>
-                    <td className={td}>{m.steering_reversals.toFixed(0)}<U>/min</U></td>
-                  </>}
-                  {show('tyres') && CORNERS.map((c, i) => {
-                    const y = m.tyres.find(x => x.corner === c)
-                    const cls = `${td} ${i === 0 ? edge : ''}`
-                    if (!y) return <td key={c} className={cls}>–</td>
-                    return (
-                      <td key={c} className={`${cls} whitespace-nowrap`}>
-                        {tempFromC(y.temp_m, units).toFixed(0)}<U>{tu}</U>
-                        <span className="opacity-30"> · </span>
-                        {(y.wear * 100).toFixed(0)}<U>%</U>
-                        <span className="opacity-30"> · </span>
-                        {/* kPa runs to three digits and needs none; psi is a
-                            two-digit number where a tenth still matters */}
-                        {(v => v.toFixed(v >= 100 ? 0 : 1))(pressureFromKpa(y.pressure, units))}<U>{pu}</U>
-                      </td>
-                    )
-                  })}
-                  {show('weather') && <>
-                    <td className={`${td} ${edge}`}>{tempFromC(m.track_temp, units).toFixed(1)}<U>{tu}</U></td>
-                    <td className={td}>{tempFromC(m.air_temp, units).toFixed(1)}<U>{tu}</U></td>
-                  </>}
-                  <td className={`${td} ${edge} ${m.off_track > 0 ? 'text-rose-500 font-semibold' : ''}`}>
-                    {m.off_track || ''}
-                  </td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
+          <LapGrid model={model} />
         </div>
       </div>
     </div>

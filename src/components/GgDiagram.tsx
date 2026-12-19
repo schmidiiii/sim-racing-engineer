@@ -99,7 +99,10 @@ function paint(
   labels: Record<string, string>,
   shares: { colorIndex: number; cells: number[] }[] | null,
   dark: boolean,
+  /** Where it stands in a layout with type of its own: the face, and how much larger */
+  type: { face: string; size: number } = { face: 'system-ui,sans-serif', size: 1 },
 ) {
+  const font = (px: number, weight = '') => `${weight} ${px * type.size}px ${type.face}`.trim()
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   ctx.clearRect(0, 0, w, h)
@@ -122,7 +125,7 @@ function paint(
   const text = dark ? 'rgba(210,215,230,0.8)' : 'rgba(50,55,70,0.75)'
   const faint = dark ? 'rgba(210,215,230,0.5)' : 'rgba(50,55,70,0.5)'
 
-  ctx.font = '10px system-ui,sans-serif'
+  ctx.font = font(10)
   ctx.lineWidth = 1
 
   // Grid and numbers, one line per half g
@@ -225,7 +228,7 @@ function paint(
 
     // The figure for each region, in a box on the region's own colour. One line
     // per lap where laps are being compared.
-    ctx.font = 'bold 10px system-ui,sans-serif'
+    ctx.font = font(10, 'bold')
     ctx.textAlign = 'center'
     ctx.textBaseline = 'middle'
     for (let row = 0; row < 3; row++) {
@@ -236,11 +239,11 @@ function paint(
         shares.forEach((sh, k) => {
           const label = `${sh.cells[i].toFixed(1)}%`
           const wTxt = ctx.measureText(label).width
-          const y = yc + (k - (shares.length - 1) / 2) * 15
+          const y = yc + (k - (shares.length - 1) / 2) * 15 * type.size
           ctx.fillStyle = dark ? 'rgba(14,16,22,0.86)' : 'rgba(255,255,255,0.88)'
           ctx.strokeStyle = REGION_COLORS[i]
           ctx.lineWidth = 1
-          const bw = wTxt + 8, bh = 13
+          const bw = wTxt + 8, bh = 13 * type.size
           ctx.beginPath()
           ctx.roundRect(x - bw / 2, y - bh / 2, bw, bh, 3)
           ctx.fill()
@@ -256,7 +259,7 @@ function paint(
   // and skipped when the frame is too small to hold them without overlapping.
   if (IW > 300 && IH > 220) {
     ctx.fillStyle = faint
-    ctx.font = '9px system-ui,sans-serif'
+    ctx.font = font(9)
     const put = (s: string, x: number, y: number, align: CanvasTextAlign, base: CanvasTextBaseline) => {
       ctx.textAlign = align; ctx.textBaseline = base; ctx.fillText(s, x, y)
     }
@@ -273,16 +276,13 @@ function paint(
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
-export default function GgDiagram() {
+/** The accelerations of the selected laps and what can be said about them */
+export function useGg() {
   const t = useT()
   const { sessions, selectedLapKeys } = useSessionStore()
   const [laps, setLaps] = useState<LapGg[]>([])
   const [status, setStatus] = useState<'idle' | 'loading' | 'ok' | 'nodata'>('idle')
   const [showShares, setShowShares] = useState(false)
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const lapsRef = useRef<LapGg[]>([])
-  const sizeRef = useRef({ w: 560, h: 380 })
 
   const lapKeyStr = selectedLapKeys.join(',')
 
@@ -321,8 +321,6 @@ export default function GgDiagram() {
     return () => { cancelled = true }
   }, [lapKeyStr, sessions.length])
 
-  useEffect(() => { lapsRef.current = laps }, [laps])
-
   // Three laps of numbers in one cell is unreadable, so beyond that the shares
   // stay off however the toggle is set
   const shares = useMemo(
@@ -331,8 +329,6 @@ export default function GgDiagram() {
       : null),
     [showShares, laps],
   )
-  const sharesRef = useRef(shares)
-  useEffect(() => { sharesRef.current = shares }, [shares])
 
   // One limit per direction. Sideways a car reaches much further than the engine
   // does forwards, so a single shared scale would leave the top of the frame
@@ -392,6 +388,23 @@ export default function GgDiagram() {
     inLeft: t('ggRegionInLeft'),
   }), [t])
 
+  return {
+    laps, stats, limit, shares, showShares, setShowShares, regionLabels,
+    message: !selectedLapKeys.length ? t('selectLapsCompare') : status === 'loading' ? t('loading')
+      : status === 'nodata' ? t('ggNoData') : null,
+  }
+}
+export type GgModel = ReturnType<typeof useGg>
+
+/** The plot itself. By itself it takes the width it is given and the height that
+ *  goes with it; with `fill` it fills the box it stands in. */
+export function GgCanvas({ model, fill }: { model: GgModel; fill?: { face: string; size: number } }) {
+  const { laps, limit, regionLabels, shares } = model
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const wrapRef = useRef<HTMLDivElement>(null)
+  const sizeRef = useRef({ w: 560, h: 380 })
+  const face = fill?.face, size = fill?.size
+
   useEffect(() => {
     const wrap = wrapRef.current, canvas = canvasRef.current
     if (!wrap || !canvas) return
@@ -405,13 +418,19 @@ export default function GgDiagram() {
       canvas.style.height = `${h}px`
       const ctx = canvas.getContext('2d')
       if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
-      paint(canvas, lapsRef.current, w, h, limit, regionLabels,
-        sharesRef.current,
-        document.documentElement.classList.contains('dark'))
+      paint(canvas, laps, w, h, limit, regionLabels,
+        shares,
+        document.documentElement.classList.contains('dark'),
+        face && size ? { face, size } : undefined)
     }
 
     const ro = new ResizeObserver(() => {
       const rect = wrap.getBoundingClientRect()
+      if (face) {
+        sizeRef.current = { w: Math.round(rect.width), h: Math.round(rect.height) }
+        redraw()
+        return
+      }
       const w = Math.max(320, Math.min(760, Math.round(rect.width)))
       // Taller than half its width: braking reaches down about twice as far as
       // the engine reaches up, so the vertical needs the room
@@ -420,20 +439,29 @@ export default function GgDiagram() {
     })
     ro.observe(wrap)
     redraw()
-    return () => ro.disconnect()
-  }, [laps, limit, regionLabels, showShares])
+    // The colours are read when it is drawn, so a change of theme is a redraw
+    const mo = new MutationObserver(redraw)
+    mo.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] })
+    // Text drawn before its face has arrived is drawn in another
+    if (face) document.fonts.ready.then(redraw)
+    return () => { ro.disconnect(); mo.disconnect() }
+  }, [laps, limit, regionLabels, shares, face, size])
 
-  if (!selectedLapKeys.length)
-    return <div className="flex-1 flex items-center justify-center">
-      <p className="text-sm text-muted-foreground">{t('selectLapsCompare')}</p>
+  return (
+    <div ref={wrapRef} className={fill ? 'absolute inset-0 overflow-hidden' : 'w-[min(60vw,700px)] min-w-[320px]'}>
+      <canvas ref={canvasRef} style={{ display: 'block' }} />
     </div>
-  if (status === 'loading')
+  )
+}
+
+export default function GgDiagram() {
+  const t = useT()
+  const model = useGg()
+  const { laps, stats, showShares, setShowShares, message } = model
+
+  if (message)
     return <div className="flex-1 flex items-center justify-center">
-      <p className="text-xs text-muted-foreground">{t('loading')}</p>
-    </div>
-  if (status === 'nodata')
-    return <div className="flex-1 flex items-center justify-center">
-      <p className="text-sm text-muted-foreground">{t('ggNoData')}</p>
+      <p className="text-sm text-muted-foreground">{message}</p>
     </div>
 
   return (
@@ -467,9 +495,7 @@ export default function GgDiagram() {
               ))}
             </div>
           </div>
-          <div ref={wrapRef} className="w-[min(60vw,700px)] min-w-[320px]">
-            <canvas ref={canvasRef} style={{ display: 'block' }} />
-          </div>
+          <GgCanvas model={model} />
           <p className="text-[10px] text-muted-foreground mt-1 text-center">{t('ggAxes')}</p>
         </div>
 
